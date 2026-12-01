@@ -2,7 +2,7 @@
  * BPFlow — 内容脚本主流程
  * 职责：翻译调度与取消 / 悬浮球与快捷面板（Shadow DOM）/ 划词翻译 / 增量翻译 / 站点规则
  */
-/* global LF, LF_DEFAULTS, LF_MERGE, LF_SCAN, LF_MARKS, LF_UI_CSS, LF_VIEW, LF_DOM */
+/* global LF, LF_DEFAULTS, LF_MERGE, LF_SCAN, LF_MARKS, LF_UI_CSS, LF_VIEW, LF_DOM, LF_NORMALIZE_HOST, LF_IS_BLOCKED_SITE */
 /*
  * 依赖 content/scan.js（LF_SCAN）：文本块扫描与脏块收集
  *      content/marks.js（LF_MARKS）：译文落地
@@ -33,7 +33,7 @@
 
   /* ============================== 工具 ============================== */
 
-  const normText = LF_SCAN.textOf;
+  const normText = (block) => LF_SCAN.textOf(block, LF_MARKS.originalOf(block));
 
   // 与设置页 / 弹窗共用同一份实现（shared/dom-utils.js）
   const send = LF_DOM.send;
@@ -46,20 +46,19 @@
 
   /* ============================== 设置 ============================== */
 
-  async function ensureSettings() {
-    // 只取「公开设置」：后台已把 apiKey 剥离到 storage.local，内容脚本永远读不到密钥
-    const r = await send({ type: 'lf:getSettings' });
-    state.settings = LF_MERGE(LF_DEFAULTS, (r && r.ok && r.settings) ? r.settings : {});
-    syncPanelFromSettings();
-    return state.settings;
-  }
+  let initialized = false;
+  let siteActive = false;
+  let selectionVersion = 0;
+  let autoTimer;
+  let siteObserver;
 
   async function updateSettings(patch) {
-    // 读-改-写：浮动面板只改自己关心的字段，不能把整份旧快照盖回去
-    // （设置页可能刚改过别的项；旧版这里会把它们一起冲掉）
-    const o = await chrome.storage.sync.get('settings');
-    state.settings = LF_MERGE(LF_MERGE(LF_DEFAULTS, (o && o.settings) || {}), patch);
-    await chrome.storage.sync.set({ settings: state.settings });
+    if (!siteActive) return;
+    const result = await send({ type: 'lf:patchSettings', patch });
+    if (!result || !result.ok) {
+      syncPanelFromSettings();
+      showPanelError((result && result.error) || '无法保存设置');
+    }
   }
 
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -67,20 +66,55 @@
     const oldS = changes.settings.oldValue || {};
     const newS = changes.settings.newValue || {};
     state.settings = LF_MERGE(LF_DEFAULTS, newS);
+    updateSiteAvailability();
+    if (!siteActive) return;
     syncPanelFromSettings();
 
     const langChanged = oldS.targetLang !== newS.targetLang || oldS.sourceLang !== newS.sourceLang;
     const modeChanged = oldS.displayMode !== newS.displayMode;
     const styleChanged = JSON.stringify(oldS.style || {}) !== JSON.stringify(newS.style || {});
     if (styleChanged) reapplyStyles();
+    if (langChanged || newS.selectionToolbar === false) hideSelBar();
     if (state.on && (langChanged || modeChanged)) retranslate();
   });
+
+  function siteRule(settings) {
+    const rules = settings.siteRules || {};
+    const host = LF_NORMALIZE_HOST(location.hostname);
+    return host && (rules[host] || Object.entries(rules).find(([key]) => LF_NORMALIZE_HOST(key) === host)?.[1]);
+  }
+
+  function updateSiteAvailability() {
+    if (!initialized) return;
+    const allowed = !!state.settings && !LF_IS_BLOCKED_SITE(state.settings, location.hostname);
+    if (allowed === siteActive) return;
+    siteActive = allowed;
+    if (!allowed) {
+      clearTimeout(autoTimer);
+      if (siteObserver) siteObserver.disconnect();
+      if (state.on || state.translating) restore();
+      hideSelBar();
+      hideTooltip();
+      state.live = false;
+      state.liveGen = null;
+      if (ui) ui.host.remove();
+      return;
+    }
+    if (ui) document.documentElement.appendChild(ui.host);
+    else buildUI();
+    syncPanelFromSettings();
+    observeMutations();
+    autoTimer = setTimeout(() => {
+      const rule = siteRule(state.settings);
+      if (siteActive && !state.on && ((rule && rule.auto) || state.settings.autoTranslate)) translatePage();
+    }, 900);
+  }
 
   /* ============================== 翻译应用 ============================== */
 
   // 落地逻辑见 content/marks.js（LF_MARKS），这里只绑定当前设置
-  function applyTranslation(block, translated) {
-    return LF_MARKS.applyTranslation(block, translated, state.settings);
+  function applyTranslation(block, translated, source) {
+    return LF_MARKS.applyTranslation(block, translated, state.settings, source);
   }
 
   function reapplyStyles() {
@@ -93,17 +127,7 @@
     state.translating = false;
     dirty.clear();
     clearTimeout(moTimer);
-    document.querySelectorAll('lf-translation').forEach((el) => el.remove());
-    document.querySelectorAll('[data-lf-done]').forEach((b) => {
-      b.querySelectorAll(':scope > lf-original').forEach((h) => {
-        while (h.firstChild) b.insertBefore(h.firstChild, h);
-        h.remove();
-      });
-      b.querySelectorAll(':scope > lf-text').forEach((t) => t.remove());
-      b.classList.remove('lf-replaced', 'lf-hoverable');
-      delete b.dataset.lfDone;
-      delete b.dataset.lfHoverText;
-    });
+    LF_MARKS.restoreAll(document);
     hideProgress(0);
     hideTooltip();
     updateBallUI();
@@ -113,7 +137,6 @@
   function retranslate() {
     if (!state.on) return;
     restore();
-    state.on = true;
     translatePage();
   }
 
@@ -125,15 +148,33 @@
    * @param {?Element[]} [presetBlocks] 只翻这些块（增量路径直接给脏块，避免全页重扫）
    */
   async function translatePage(silent, presetBlocks) {
-    if (state.translating) return; // 正在翻译：新内容已进 dirty，等这轮结束再补
+    if (!siteActive || state.translating) return;
     const myToken = ++state.token;
     state.on = true;
     state.translating = true;
     updateBallUI();
     updatePanelState();
 
-    await ensureSettings();
-    const settings = state.settings;
+    const isCurrent = () => state.token === myToken && state.on && siteActive;
+    try {
+      await runPageTranslation(silent, presetBlocks, state.settings, isCurrent);
+    } catch (error) {
+      if (isCurrent()) {
+        showPanelError(error.message || '翻译失败');
+        if (!silent) toast('翻译失败，请重试');
+      }
+    } finally {
+      if (isCurrent()) {
+        state.translating = false;
+        if (!silent) hideProgress(0.5);
+        updateBallUI();
+        updatePanelState();
+        if (dirty.size) scheduleDirty();
+      }
+    }
+  }
+
+  async function runPageTranslation(silent, presetBlocks, settings, isCurrent) {
     // 夹住范围：导入的脏值（0 / 负数）会让 slice(0, maxUnits) 行为异常（0 块 / 丢掉最后一块）
     const rawUnits = Number((settings.advanced && settings.advanced.maxUnits) || 600);
     const maxUnits = Number.isFinite(rawUnits) ? Math.max(50, Math.min(3000, Math.round(rawUnits))) : 600;
@@ -150,57 +191,77 @@
       list = limited ? scanned.slice(0, maxUnits) : scanned;
     }
 
-    const seen = new Set();
-    const uniqueTexts = [];
-    for (const b of list) {
-      const t = normText(b);
-      if (t && !seen.has(t)) { seen.add(t); uniqueTexts.push(t); }
+    const snapshots = list.map((block) => ({ block, text: normText(block) }))
+      .filter(({ text }) => text.length >= minLen && text.length <= LF_SCAN.MAX_BLOCK_CHARS);
+    const visible = [], remaining = [];
+    for (const entry of snapshots) {
+      const rect = entry.block.getBoundingClientRect();
+      (rect.bottom > 0 && rect.top < window.innerHeight ? visible : remaining).push(entry);
     }
+    const byText = new Map();
+    for (const entry of [...visible, ...remaining]) {
+      if (!byText.has(entry.text)) byText.set(entry.text, []);
+      byText.get(entry.text).push(entry);
+    }
+    const uniqueTexts = [...byText.keys()];
 
     if (!uniqueTexts.length) {
-      state.translating = false;
-      if (!silent) hideProgress(0.3);
-      updateBallUI();
-      updatePanelState();
       if (!silent) toast('未发现可翻译的文本');
       return;
     }
 
     if (!silent) showProgress(0.04, '正在准备翻译…');
 
-    const resultMap = new Map();
+    let pending = [];
+    let rendering;
     let done = 0;
     let anyOk = false;
     let lastError = null;
+    let renderFailed = false;
     const chunks = chunk(uniqueTexts, 16);
-    /*
-     * 窗口式并发：同时保持 LANES 批在途。
-     * 旧实现「一批全部回来才发下一批」，把后台 runPool 的并发能力锁死在单批之内——
-     * 对 batch≥16 的引擎（Bing 20 / DeepL 25 / OpenAI 16）而言一批正好等于一次请求，
-     * 整页耗时等于逐批相加（600 块 ≈ 38 次串行请求）。
-     * 结果仍按批内下标写入同一 resultMap，不存在乱序；取消令牌在每次 await 前后各校验一次。
-     * 车道数不超过用户设置的总并发（并发=1 时退化为原来的完全串行）。
-     */
     const rawConc = Number(settings.advanced && settings.advanced.concurrency);
     const conc = Number.isFinite(rawConc) ? Math.max(1, Math.round(rawConc)) : 4;
     const LANES = Math.min(2, conc);
     let cursor = 0;
 
+    const renderPending = async () => {
+      try {
+        while (pending.length) {
+          await nextRenderFrame();
+          if (!isCurrent()) break;
+          const unchanged = pending.splice(0, 32).filter(({ block, text }) => {
+            if (!block.isConnected) return false;
+            const current = normText(block);
+            if (current === text) return true;
+            if (current) addDirty(block);
+            return false;
+          });
+          for (const { block, text, translated } of unchanged) applyTranslation(block, translated, text);
+        }
+      } catch (error) {
+        pending = [];
+        renderFailed = true;
+      } finally { rendering = undefined; }
+    };
+
     const runLane = async (laneIdx) => {
       for (;;) {
         const bi = cursor++;
         if (bi >= chunks.length) return;
-        if (state.token !== myToken || !state.on) return; // 已取消
+        if (!isCurrent()) return;
         const c = chunks[bi];
-        // 带上车道下标：后台按「车道数 + 下标」分摊并发额度，奇数并发也不会超限
         const r = await send({ type: 'lf:translate', texts: c, lanes: LANES, lane: laneIdx });
-        if (state.token !== myToken || !state.on) return;
+        if (!isCurrent()) return;
         if (r && r.ok && Array.isArray(r.results)) {
           anyOk = true;
-          c.forEach((t, i) => { if (r.results[i] != null) resultMap.set(t, r.results[i]); });
         } else {
           lastError = (r && r.error) || '网络错误，无法连接翻译服务';
         }
+        c.forEach((text, i) => {
+          const translated = r?.ok ? r.results?.[i] ?? null : null;
+          for (const entry of byText.get(text)) pending.push({ ...entry, translated });
+        });
+        rendering ||= renderPending();
         done += c.length;
         if (!silent) {
           showProgress(Math.min(0.97, 0.05 + 0.92 * (done / uniqueTexts.length)),
@@ -209,19 +270,12 @@
       }
     };
     await Promise.all(new Array(Math.min(LANES, chunks.length)).fill(0).map((v, i) => runLane(i)));
+    await rendering;
+    if (!isCurrent()) return;
 
-    for (const b of list) {
-      const t = normText(b);
-      if (!t) continue;
-      applyTranslation(b, resultMap.has(t) ? resultMap.get(t) : null);
-    }
-
-    state.translating = false;
-    if (!silent) hideProgress(0.5);
-    updateBallUI();
-    updatePanelState();
-
-    if (!anyOk && lastError) {
+    if (renderFailed) {
+      showPanelError('页面译文未能显示，请重试');
+    } else if (!anyOk && lastError) {
       showPanelError(lastError);
       if (!silent) toast('翻译失败：' + lastError);
     } else if (limited) {
@@ -229,16 +283,21 @@
     } else if (done > 0) {
       hidePanelError();
     }
+  }
 
-    // 翻译期间新增的内容已进 dirty 集合，这里补一轮（不再全页重扫）
-    if (dirty.size) scheduleDirty();
+  function nextRenderFrame() {
+    return new Promise((resolve) => {
+      if (document.hidden) { setTimeout(resolve, 0); return; }
+      const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 100);
+      const frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(); });
+    });
   }
 
   /* ============================== 悬停模式 / 划词翻译 ============================== */
 
   document.addEventListener('mouseover', (e) => {
     const s = state.settings;
-    if (!s || s.displayMode !== 'hover') return;
+    if (!siteActive || !s || s.displayMode !== 'hover') return;
     const el = e.target && e.target.closest ? e.target.closest('.lf-hoverable') : null;
     if (el && el.dataset.lfHoverText) showTooltipFor(el.dataset.lfHoverText, el);
     else hideTooltip();
@@ -252,13 +311,28 @@
 
   window.addEventListener('scroll', () => hideTooltip(), { passive: true, capture: true });
 
+  function selectionSnapshot(selection) {
+    const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+    return { anchorNode, anchorOffset, focusNode, focusOffset };
+  }
+
+  function matchesSelection(selection, snapshot) {
+    return !!selection?.rangeCount && Object.keys(snapshot).every((key) => selection[key] === snapshot[key]);
+  }
+
   async function handleSelection() {
+    if (!siteActive) return;
+    const version = ++selectionVersion;
     const sel = window.getSelection();
     const text = sel ? String(sel).trim() : '';
     if (!sel || text.length < 2 || !sel.rangeCount) return;
+    const selection = selectionSnapshot(sel);
     const rect = sel.getRangeAt(0).getBoundingClientRect();
     showTooltipAt('正在翻译…', rect);
     const r = await send({ type: 'lf:translate', texts: [text.slice(0, 1500)] });
+    if (version !== selectionVersion) return;
+    const current = window.getSelection();
+    if (!matchesSelection(current, selection) || String(current).trim() !== text) { hideTooltip(); return; }
     if (r && r.ok && r.results && r.results[0] != null) showTooltipAt(r.results[0], rect, 10000);
     else showTooltipAt('⚠ ' + ((r && r.error) || '翻译失败'), rect, 5000);
   }
@@ -278,13 +352,13 @@
     const root = host.attachShadow({ mode: 'open' });
     root.innerHTML = `
       <style>${SHADOW_CSS}</style>
-      <div id="lf-ball" title="BPFlow 实时翻译">
-        <svg viewBox="0 0 24 24" fill="none">
+      <button type="button" id="lf-ball" aria-label="BPFlow 实时翻译" aria-controls="lf-panel" aria-expanded="false">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path d="M3 6.5h9M7.5 4v2.5c0 4.5-2 8-4.5 10M5 12.5c1.5 3 4 5 7 6" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
           <path d="M12.5 20.5l4-11 4 11M14 16.8h5" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
         <span class="dot"></span>
-      </div>
+      </button>
       <div id="lf-panel" class="hidden">
         <div class="head">
           <div class="brand"><span class="logo">译</span>BPFlow</div>
@@ -294,7 +368,7 @@
         <div class="msg hidden" id="lf-panel-msg"></div>
         <div class="body">
           <div class="field">
-            <span class="lbl">翻译至</span>
+            <label class="lbl" for="lf-sel-target">翻译至</label>
             <select id="lf-sel-target"></select>
           </div>
           <div class="field">
@@ -379,37 +453,61 @@
 
   function bindBall() {
     let drag = null;
+    let suppressClick = false;
     ui.ball.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || drag) return;
+      suppressClick = false;
       const rect = ui.ball.getBoundingClientRect();
-      drag = { sx: e.clientX, sy: e.clientY, ox: rect.left, oy: rect.top, moved: false };
+      drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: rect.left, oy: rect.top, moved: false };
       try { ui.ball.setPointerCapture(e.pointerId); } catch (err) { /* noop */ }
     });
     ui.ball.addEventListener('pointermove', (e) => {
-      if (!drag) return;
+      if (!drag || e.pointerId !== drag.id) return;
       const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
       if (!drag.moved && Math.hypot(dx, dy) < 5) return;
       drag.moved = true;
       ui.ball.classList.add('dragging');
       setBallPos({ x: drag.ox + dx, y: drag.oy + dy });
     });
-    ui.ball.addEventListener('pointerup', () => {
-      if (!drag) return;
-      const wasDrag = drag.moved;
+    const clearDrag = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
       drag = null;
       ui.ball.classList.remove('dragging');
-      if (!wasDrag) togglePanel();
-      else chrome.storage.sync.get('lf:ball').then((o) => {
+    };
+    ui.ball.addEventListener('pointerup', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      suppressClick = drag.moved;
+      clearDrag(e);
+      if (suppressClick) chrome.storage.sync.get('lf:ball').then((o) => {
         const data = o && o['lf:ball'] ? o['lf:ball'] : {};
         data.pos = state.ballPos;
-        chrome.storage.sync.set({ 'lf:ball': data });
+        return chrome.storage.sync.set({ 'lf:ball': data });
       }).catch(() => { /* noop */ });
+    });
+    ui.ball.addEventListener('pointercancel', clearDrag);
+    ui.ball.addEventListener('lostpointercapture', clearDrag);
+    ui.ball.addEventListener('click', (e) => {
+      if (e.detail > 0 && suppressClick) {
+        suppressClick = false;
+        return;
+      }
+      togglePanel();
     });
     window.addEventListener('resize', () => { if (state.ballPos) setBallPos(state.ballPos); });
   }
 
   function bindPanel() {
-    ui.btnClose.addEventListener('click', () => togglePanel(false));
+    const closePanel = () => {
+      togglePanel(false);
+      ui.ball.focus();
+    };
+    ui.btnClose.addEventListener('click', closePanel);
+    ui.panel.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closePanel();
+      }
+    });
     ui.btnOptions.addEventListener('click', () => { send({ type: 'lf:openOptions' }); });
     ui.btnGo.addEventListener('click', () => {
       if (state.translating) return;
@@ -451,10 +549,7 @@
       });
     });
     ui.chkSite.addEventListener('change', async () => {
-      const rules = Object.assign({}, (state.settings && state.settings.siteRules) || {});
-      const host = location.hostname;
-      rules[host] = Object.assign({}, rules[host], { auto: ui.chkSite.checked });
-      await updateSettings({ siteRules: rules });
+      await updateSettings({ siteAuto: ui.chkSite.checked });
     });
   }
 
@@ -464,26 +559,33 @@
     ui.selTranslate.addEventListener('click', translateSelection);
     ui.selCopy.addEventListener('click', copySelection);
     ui.selClose.addEventListener('click', hideSelBar);
+    // 让按下浮条按钮时仍保留网页选区。文档监听器收到的是 Shadow DOM 宿主。
+    ui.selbar.addEventListener('mousedown', (event) => event.preventDefault());
 
     // 选中文字后弹出浮条（独立于整页翻译开关，受 selectionToolbar 设置控制）
     document.addEventListener('mouseup', (e) => {
       const s = state.settings;
-      if (!s || !s.selectionToolbar) return;
-      if (e.target && e.target.closest && e.target.closest('#lf-ui-host')) return;
+      if (!siteActive || !s || !s.selectionToolbar) return;
+      if (e.composedPath().includes(ui.host)) return;
       // 等待选区稳定后再读取
       setTimeout(handleTextSelection, 0);
     }, true);
 
     // 在浮条之外按下，收起浮条（点按钮不会触发，因按钮在浮条内）
     document.addEventListener('mousedown', (e) => {
-      if (e.target && e.target.closest && e.target.closest('#lf-selbar')) return;
+      if (e.composedPath().includes(ui.selbar)) return;
       hideSelBar();
     }, true);
+
+    document.addEventListener('selectionchange', () => {
+      if (state.selection && !matchesSelection(window.getSelection(), state.selection)) hideSelBar();
+    });
 
     window.addEventListener('scroll', () => hideSelBar(), { passive: true, capture: true });
   }
 
   function handleTextSelection() {
+    if (!siteActive) return;
     const sel = window.getSelection();
     const text = sel ? String(sel).trim() : '';
     const minLen = Math.max(1, (state.settings && state.settings.advanced && state.settings.advanced.minTextLength) || 2);
@@ -491,24 +593,27 @@
     const range = sel.getRangeAt(0);
     const rect = range.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0 && !rect.top)) { hideSelBar(); return; }
+    state.selection = selectionSnapshot(sel);
     state.selText = text.slice(0, 1500);
-    state.selRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
-    showSelBar(state.selRect);
+    showSelBar(rect);
   }
 
   function showSelBar(rect) {
     if (!ui) return;
-    const sb = ui.selbar;
-    // 复位到初始态
+    selectionVersion++;
     ui.selTranslate.disabled = false;
     ui.selTranslate.textContent = '翻译';
     ui.selCopy.textContent = '复制原文';
-    ui.selResultText = '';
+    state.selResultText = '';
     ui.selResult.textContent = '';
     ui.selResult.classList.add('hidden');
     ui.selResult.classList.remove('err');
-    sb.classList.remove('hidden');
+    ui.selbar.classList.remove('hidden');
+    positionSelBar(rect);
+  }
 
+  function positionSelBar(rect) {
+    const sb = ui.selbar;
     const pos = LF_VIEW.selBarPosition(
       rect,
       { w: sb.offsetWidth, h: sb.offsetHeight },
@@ -519,22 +624,33 @@
   }
 
   function hideSelBar() {
+    selectionVersion++;
     if (!ui) return;
     ui.selbar.classList.add('hidden');
     state.selText = '';
-    state.selRect = null;
+    state.selResultText = '';
+    state.selection = null;
   }
 
   async function translateSelection() {
+    if (!siteActive) return;
     const text = state.selText;
     if (!text) return;
+    const version = ++selectionVersion;
+    state.selResultText = '';
+    ui.selCopy.textContent = '复制原文';
     ui.selTranslate.disabled = true;
     ui.selTranslate.textContent = '翻译中…';
     ui.selResult.classList.add('hidden');
     ui.selResult.classList.remove('err');
 
     const r = await send({ type: 'lf:translate', texts: [text] });
-    if (!ui) return;
+    if (!ui || version !== selectionVersion) return;
+    const selection = window.getSelection();
+    if (!matchesSelection(selection, state.selection) || String(selection).trim().slice(0, 1500) !== text) {
+      hideSelBar();
+      return;
+    }
     ui.selTranslate.disabled = false;
     ui.selTranslate.textContent = '翻译';
 
@@ -550,15 +666,13 @@
       ui.selResult.classList.add('err');
     }
     // 结果展开后重新定位，避免超出视口
-    if (state.selRect) showSelBar(state.selRect);
-    else {
-      const sel = window.getSelection();
-      if (sel && sel.rangeCount) showSelBar(sel.getRangeAt(0).getBoundingClientRect());
-    }
+    positionSelBar(selection.getRangeAt(0).getBoundingClientRect());
   }
 
   async function copySelection() {
-    const text = state.selResultText || state.selText;
+    if (!siteActive) return;
+    const result = state.selResultText;
+    const text = result || state.selText;
     if (!text) return;
     let ok = false;
     try {
@@ -573,7 +687,7 @@
         ta.remove();
       } catch (_) { ok = false; }
     }
-    toast(ok ? (state.selResultText ? '译文已复制' : '原文已复制') : '复制失败');
+    toast(ok ? (result ? '译文已复制' : '原文已复制') : '复制失败');
   }
 
   function togglePanel(force) {
@@ -584,6 +698,7 @@
       positionPanel();
     }
     ui.panel.classList.toggle('hidden', !show);
+    ui.ball.setAttribute('aria-expanded', String(show));
   }
 
   function positionPanel() {
@@ -614,7 +729,7 @@
     });
 
     // 站点规则
-    const rule = (s.siteRules || {})[location.hostname];
+    const rule = siteRule(s);
     ui.chkSite.checked = !!(rule && rule.auto);
 
     // 引擎名
@@ -654,15 +769,20 @@
     ui.msg.classList.add('hidden');
   }
 
+  let progressTimer;
   function showProgress(p, label) {
     if (!ui) return;
+    clearTimeout(progressTimer);
     ui.progress.classList.remove('hidden');
     ui.progressBar.style.width = (p * 100).toFixed(1) + '%';
     ui.progressLabel.textContent = label || '';
   }
   function hideProgress(delay) {
     if (!ui) return;
-    setTimeout(() => {
+    clearTimeout(progressTimer);
+    const token = state.token;
+    progressTimer = setTimeout(() => {
+      if (token !== state.token) return;
       ui.progress.classList.add('hidden');
       ui.progressBar.style.width = '0%';
     }, (delay || 0) * 1000);
@@ -715,6 +835,10 @@
 
   chrome.runtime.onMessage.addListener((msg, sender, resp) => {
     if (!msg || !msg.type) return false;
+    if (!siteActive && ['lf:toggle', 'lf:status', 'lf:selection', 'lf:liveStarted'].includes(msg.type)) {
+      resp({ ok: false, error: initialized ? '此站点已禁用 BPFlow' : 'BPFlow 正在读取站点设置' });
+      return false;
+    }
     switch (msg.type) {
       case 'lf:toggle':
         if (typeof msg.value === 'boolean') {
@@ -733,12 +857,16 @@
         return false;
       case 'lf:liveStarted':
         state.live = true;
+        state.liveGen = msg.gen;
         updateLiveBtn();
         resp({ ok: true });
         return false;
       case 'lf:liveEnd':
+        if (state.liveGen && msg.gen && msg.gen !== state.liveGen) return false;
         state.live = false;
+        state.liveGen = null;
         updateLiveBtn();
+        if (siteActive && msg.error) toast('⚠ ' + msg.error);
         resp({ ok: true });
         return false;
       case 'lf:liveError':
@@ -763,28 +891,31 @@
 
   function addDirty(block) {
     if (!block || dirty.size >= 500) return; // 上限：极端 SPA 不至于把内存拖爆
-    if (!LF_SCAN.isTranslatableBlock(block)) return; // 与整页扫描同一套跳过规则
+    if (!LF_SCAN.isTranslatableBlock(block) && LF_MARKS.markedAncestor(block) !== block) return;
     dirty.add(block);
   }
 
   /** 把一批 mutation 折算成脏块（只登记，不翻译） */
   function collectDirty(muts) {
+    const isOutput = (node) => node.nodeType === 1 && ['LF-TRANSLATION', 'LF-TEXT'].includes(node.tagName);
+    const queueElement = (element) => {
+      if (!element) return;
+      const block = LF_MARKS.markedAncestor(element);
+      if (!LF_SCAN.isSkipped(element) || LF_MARKS.originalOf(block)?.contains(element)) {
+        addDirty(block || LF_SCAN.findBlockAncestor(element));
+      }
+    };
     for (const m of muts) {
-      if (m.type === 'characterData') {
-        const p = m.target && m.target.parentElement;
-        if (!p || !p.closest) continue;
-        if (LF_SCAN.isSkipped(p)) continue;
-        addDirty(LF_SCAN.findBlockAncestor(p));
+      if (m.type !== 'childList') {
+        queueElement(m.target.nodeType === 1 ? m.target : m.target.parentElement);
         continue;
       }
+      for (const node of m.removedNodes) LF_MARKS.pruneRemoved(node);
+      if ([...m.addedNodes, ...m.removedNodes].some((node) => !isOutput(node))) queueElement(m.target);
       for (const n of m.addedNodes) {
         if (n.nodeType === 1) {
-          if (n.id === 'lf-ui-host' || n.id === 'lf-video-host' || n.tagName === 'LF-TRANSLATION') continue;
-          if (n.hasAttribute && n.hasAttribute('data-lf-skip')) continue;
-          if (n.closest && n.closest('#lf-ui-host,[data-lf-skip]')) continue;
+          if (isOutput(n) || LF_SCAN.isSkipped(n)) continue;
           LF_SCAN.collectLeafBlocks(n, dirty, 500);
-        } else if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim()) {
-          addDirty(LF_SCAN.findBlockAncestor(n.parentElement));
         }
       }
     }
@@ -804,15 +935,11 @@
     const list = [];
     for (const b of dirty) {
       dirty.delete(b);
-      if (!b.isConnected || b.dataset.lfDone) continue;
-      if (!LF_SCAN.isTranslatableBlock(b)) continue; // 二次校验：脏集合可能被旧规则塞入过
-      const t = normText(b);
-      if (!t || t.length < minLen) continue;
-      try {
-        const st = getComputedStyle(b);
-        if (st.display === 'none' || st.visibility === 'hidden') continue;
-        if (!b.getClientRects().length) continue;
-      } catch (e) { continue; }
+      if (!b.isConnected) { LF_MARKS.removeTranslation(b); continue; }
+      const text = normText(b);
+      if (LF_MARKS.isCurrent(b, text)) continue;
+      LF_MARKS.removeTranslation(b);
+      if (!LF_SCAN.isUsableBlock(b, minLen)) continue;
       list.push(b);
       if (list.length >= 60) break;
     }
@@ -825,33 +952,24 @@
   }
 
   function observeMutations() {
-    const mo = new MutationObserver((muts) => {
+    siteObserver ||= new MutationObserver((muts) => {
       if (!state.on) return;
       const before = dirty.size;
       collectDirty(muts);
       // 翻译中也不丢：新块先入 dirty，本轮结束后统一补
       if (dirty.size !== before) scheduleDirty();
     });
-    mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    siteObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'translate', 'contenteditable'] });
   }
 
   /* ============================== 启动 ============================== */
 
   async function init() {
-    await ensureSettings();
-    await restoreBallPos();
-    const host = location.hostname;
-    if ((state.settings.blacklist || []).indexOf(host) !== -1) return; // 黑名单：完全禁用
-
-    buildUI();
-    syncPanelFromSettings();
-
-    const rule = (state.settings.siteRules || {})[host];
-    if ((rule && rule.auto) || state.settings.autoTranslate) {
-      setTimeout(() => { if (!state.on) translatePage(); }, 900);
-    }
-
-    observeMutations();
+    const [result] = await Promise.all([send({ type: 'lf:getSettings' }), restoreBallPos()]);
+    if (!state.settings && result && result.ok) state.settings = LF_MERGE(LF_DEFAULTS, result.settings);
+    initialized = true;
+    updateSiteAvailability();
   }
 
   async function restoreBallPos() {

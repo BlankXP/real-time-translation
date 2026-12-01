@@ -3,112 +3,17 @@
  * 职责：批量调度与并发控制 / 译文缓存 / 直播会话 / 快捷键 / 右键菜单
  * 引擎适配在 engines.js，纯函数（缓存键、分片）在 shared/translate-core.js
  */
-/* global LF_DEFAULTS, LF_MERGE, LF_RESOLVE_VOICE, LF_MIGRATE_SETTINGS,
-   LF_SPLIT_SECRETS, LF_APPLY_SECRETS, LF_MERGE_SECRETS, LF_VALIDATE_ENDPOINT, LF_CORE, LF_ENGINES */
-importScripts('../shared/langs.js', '../shared/defaults.js', '../shared/translate-core.js', 'engines.js');
+/* global LF_RESOLVE_VOICE, LF_VALIDATE_ENDPOINT, LF_IS_BLOCKED_SITE, LF_CORE, LF_ENGINES, LF_SETTINGS, LF_CACHE, LF_TRANSLATION_QUEUE */
+importScripts('../shared/langs.js', '../shared/defaults.js', '../shared/translate-core.js', 'settings.js', 'engines.js',
+  'cache.js', 'translation-queue.js');
 /* 注：MV3 Service Worker 默认严格模式 */
 
-const { cacheKey, chunkTexts, splitLongText, laneConcurrency, assembleResults } = LF_CORE;
+const { cacheKey, providerFingerprint, chunkTexts, splitLongText, laneConcurrency, assembleResults } = LF_CORE;
+const { getSettings, getPublicSettings, editSettings, patchPublicSettings } = LF_SETTINGS;
 
-/* ============================== 设置 ============================== */
-
-/*
- * 存储分层：
- *   chrome.storage.sync['settings']  —— 公开设置（语言/样式/引擎名/站点规则…）
- *   chrome.storage.local['lf:secrets'] —— 只放 API Key，不参与账号同步
- * 内容脚本/弹窗只拿公开设置，永远看不到密钥。
- */
-const SECRET_KEY = 'lf:secrets';
-
-let _secrets = null;        // 内存缓存，local 变更时失效
-let _secretsMigrated = false;
-
-async function readSecrets() {
-  if (_secrets) return _secrets;
-  try {
-    const o = await chrome.storage.local.get(SECRET_KEY);
-    _secrets = LF_MERGE_SECRETS({}, (o && o[SECRET_KEY]) || {});
-  } catch (e) {
-    _secrets = LF_MERGE_SECRETS();
-  }
-  return _secrets;
-}
-
-async function readPublicSettings() {
-  const o = await chrome.storage.sync.get('settings');
-  return LF_MIGRATE_SETTINGS(LF_MERGE(LF_DEFAULTS, (o && o.settings) || {}));
-}
-
-/** 老版本把 API Key 存在 sync 里：一次性搬到 local，并从 sync 抹掉 */
-async function migrateSecretsOnce(pub) {
-  if (_secretsMigrated) return pub;
-  const split = LF_SPLIT_SECRETS(pub);
-  if (!split.hadKeys) { _secretsMigrated = true; return pub; }
-  const secrets = LF_MERGE_SECRETS(await readSecrets(), split.secrets);
-  try {
-    // 顺序很关键：本地没落盘就绝不从 sync 删，否则用户的 Key 会被彻底抹掉。
-    // 失败时保持 _secretsMigrated 为 false，下次调用再试。
-    await chrome.storage.local.set({ [SECRET_KEY]: secrets });
-  } catch (e) {
-    console.log('[LF-BG] 密钥迁移失败，保留 sync 中的旧值稍后重试：' + ((e && e.message) || e));
-    return pub;
-  }
-  _secrets = secrets;
-  try { await chrome.storage.sync.set({ settings: split.pub }); } catch (e) { /* 下次启动会再清一次，无副作用 */ }
-  _secretsMigrated = true;
-  console.log('[LF-BG] 已把 API Key 从 storage.sync 迁移到本地（不再随 Chrome 账号同步）');
-  return split.pub;
-}
-
-/** 完整设置（含密钥）：仅供后台自己使用 */
-async function getSettings() {
-  const pub = await migrateSecretsOnce(await readPublicSettings());
-  return LF_APPLY_SECRETS(pub, await readSecrets());
-}
-
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[SECRET_KEY]) _secrets = null;
-});
-
-/* ============================== 缓存 ============================== */
-
-let _cache = null;          // Map（LRU，插入序即访问序）
-let _cacheSaveTimer = null;
-
-/* 缓存键 / 分片等纯函数见 shared/translate-core.js（LF_CORE） */
-
-async function loadCache() {
-  if (_cache) return _cache;
-  try {
-    const o = await chrome.storage.local.get('lf:cache');
-    _cache = new Map(o && o['lf:cache'] ? o['lf:cache'] : []);
-  } catch (e) {
-    _cache = new Map();
-  }
-  return _cache;
-}
-
-function scheduleCacheSave() {
-  if (_cacheSaveTimer) clearTimeout(_cacheSaveTimer);
-  _cacheSaveTimer = setTimeout(flushCache, 1500);
-}
-
-async function flushCache() {
-  if (!_cache) return;
-  // 双保险：导入校验已是第一道闸，这里再夹一次 —— maxCache<=0 时
-  // `while (size > max)` 在空 Map 上恒真（delete(undefined) 不改变 size），会卡死 SW。
-  const raw = (await getSettings()).advanced.maxCache;
-  const n = Number(raw);
-  const max = Number.isFinite(n) ? Math.max(50, Math.min(5000, Math.round(n))) : 800;
-  let guard = _cache.size + 1;
-  while (_cache.size > max && guard-- > 0) {
-    const oldest = _cache.keys().next().value;
-    if (oldest === undefined) break; // 空缓存兜底，绝不空转
-    _cache.delete(oldest); // 淘汰最旧
-  }
-  try {
-    await chrome.storage.local.set({ 'lf:cache': Array.from(_cache.entries()).slice(-max) });
-  } catch (e) { /* 存储满时静默 */ }
+function cacheLimit(settings) {
+  const limit = Number(settings.advanced.maxCache);
+  return Number.isFinite(limit) ? Math.max(50, Math.min(5000, Math.round(limit))) : 800;
 }
 
 /* ============================== 批量调度 ============================== */
@@ -129,7 +34,7 @@ async function runPool(tasks, limit) {
         results[i] = await tasks[i]();
       } catch (e) {
         results[i] = null;
-        console.log('[LF-BG] 并发任务失败（槽位 ' + i + '）：' + ((e && e.message) || String(e)));
+        console.log('[LF-BG] 并发任务失败（槽位 ' + i + '）');
       }
     }
   });
@@ -137,18 +42,70 @@ async function runPool(tasks, limit) {
   return results;
 }
 
-/**
- * 核心翻译入口
- * @param {string[]} texts
- * @param {?object} overrideProvider 指定引擎（「测试连接」用）
- * @param {{bypassCache?: boolean, lanes?: number, lane?: number}} [opts]
- *   bypassCache：测试连接必须绕缓存，否则会假成功
- *   lanes / lane：调用方同时在途的批数与本请求所在车道（内容脚本窗口并发）。
- *   总并发按车道分摊，避免峰值翻倍
- * @returns {Promise<{ok:boolean, results:?string[], error:?string, stats:object}>}
- */
-async function translateTexts(texts, overrideProvider, opts) {
-  const settings = await getSettings();
+const pendingTexts = new Map();
+
+function waitForTranslations(entries, signal) {
+  const complete = Promise.all(entries.map((entry) => entry.result));
+  if (!signal) return complete;
+  return new Promise((resolve) => {
+    const cancel = () => resolve(null);
+    signal.addEventListener('abort', cancel, { once: true });
+    if (signal.aborted) cancel();
+    complete.then((results) => {
+      signal.removeEventListener('abort', cancel);
+      resolve(results);
+    });
+  });
+}
+
+async function runTranslationBatch(batch, prov, source, target, limit) {
+  const signal = batch.controller.signal;
+  let results;
+  let error;
+  try {
+    const api = LF_ENGINES.API[prov.type] || { batch: 10 };
+    const units = batch.entries.flatMap((entry, idx) => {
+      const parts = splitLongText(entry.text, api.maxSize, api.measure);
+      return parts.map((text, part) => ({ idx, part, total: parts.length, text, entry }));
+    });
+    const chunks = chunkTexts(units.map((unit) => unit.text), api.batch, api.maxSize, api.measure);
+    let cursor = 0;
+    const tasks = chunks.map((chunk) => {
+      const group = units.slice(cursor, cursor + chunk.length);
+      cursor += chunk.length;
+      return async () => {
+        try {
+          const out = await LF_TRANSLATION_QUEUE.run(async () => {
+            signal.throwIfAborted();
+            const texts = group.filter((unit) => unit.entry.readers).map((unit) => unit.text);
+            if (!texts.length) return [];
+            // Keep response positions stable if an abandoned item is removed before dispatch.
+            const active = group.map((unit) => !!unit.entry.readers);
+            const translated = await LF_ENGINES.callEngine(prov, texts, source, target, signal);
+            let index = 0;
+            return active.map((included) => included ? translated[index++] : null);
+          }, signal);
+          return { ok: true, out };
+        } catch (e) { return { ok: false, error: e.message }; }
+      };
+    });
+    const chunkResults = await runPool(tasks, limit);
+    const assembled = assembleResults({ units, chunkSizes: chunks.map((chunk) => chunk.length),
+      chunkResults, count: batch.entries.length });
+    results = assembled.values;
+    error = assembled.firstError;
+  } catch (e) { error = e.message; }
+  batch.entries.forEach((entry, i) => {
+    if (pendingTexts.get(entry.identity) === entry) pendingTexts.delete(entry.identity);
+    entry.resolve({ value: results?.[i] ?? null, error });
+  });
+}
+
+async function translateTexts(texts, overrideProvider, opts = {}) {
+  const settings = opts.settings || await getSettings();
+  const signal = opts.signal;
+  const cancelled = { ok: false, error: '翻译已取消' };
+  if (signal?.aborted) return cancelled;
   const prov = overrideProvider
     || settings.providers.find((p) => p.id === settings.activeProviderId && p.enabled !== false)
     || settings.providers.find((p) => p.enabled !== false);
@@ -156,70 +113,55 @@ async function translateTexts(texts, overrideProvider, opts) {
 
   const source = settings.sourceLang || 'auto';
   const target = settings.targetLang || 'zh-CN';
-  const api = LF_ENGINES.API[prov.type] || { batch: 10 };
-  const concurrency = Math.max(1, Math.min(8, settings.advanced.concurrency || 4));
-  // 单请求内部并发 = 全局并发 / 在途车道数（内容脚本一次只发一批时 lanes=1，行为与旧版一致）
-  // lane 是该请求所在的车道下标：余数分给前几条车道，保证各车道之和恰好等于用户设置值
-  const perLane = laneConcurrency(concurrency, opts && opts.lanes, opts && opts.lane);
-
-  const useCache = !(opts && opts.bypassCache) && settings.advanced.cacheEnabled !== false;
-  const cache = useCache ? await loadCache() : null;
-
+  const concurrency = settings.advanced.concurrency;
+  LF_TRANSLATION_QUEUE.initialize(concurrency);
+  const perLane = laneConcurrency(concurrency, opts.lanes, opts.lane);
+  const maxEntries = cacheLimit(settings);
+  const cache = !opts.bypassCache && settings.advanced.cacheEnabled !== false ? await LF_CACHE.load(maxEntries) : null;
+  if (signal?.aborted) return cancelled;
   const results = new Array(texts.length);
-  const needIdx = [];   // 需要真实请求的下标
+  const missed = [];
+  const batch = { entries: [], controller: new AbortController(), readers: 0 };
+  const profile = JSON.stringify([prov.id, providerFingerprint(prov), prov.apiKey || '', source, target]);
   texts.forEach((t, i) => {
-    if (cache) {
-      const key = cacheKey(prov, source, target, t);
-      const hit = cache.get(key);
-      if (hit != null) {
-        cache.delete(key); cache.set(key, hit); // LRU 刷新
-        results[i] = hit;
-        return;
-      }
+    const key = cache ? cacheKey(prov, source, target, t) : undefined;
+    const hit = cache?.get(key);
+    if (hit != null) { results[i] = hit; return; }
+    const identity = opts.bypassCache ? undefined : profile + '\n' + t;
+    let entry = pendingTexts.get(identity);
+    if (!entry) {
+      entry = { identity, text: t, batch, readers: 0 };
+      entry.result = new Promise((resolve) => { entry.resolve = resolve; });
+      batch.entries.push(entry);
+      if (identity !== undefined) pendingTexts.set(identity, entry);
     }
-    needIdx.push(i);
+    entry.readers++;
+    entry.batch.readers++;
+    missed.push({ i, key, entry });
   });
-
+  if (batch.entries.length) runTranslationBatch(batch, prov, source, target, prov.type === 'openai' ? Math.min(2, perLane) : perLane);
   let fetched = 0, failed = 0;
-  if (needIdx.length) {
-    // 超长文本先按句切分，再按 (待翻文本下标, 第几片) 记账
-    const units = [];
-    needIdx.forEach((origIdx, pos) => {
-      const t = texts[origIdx];
-      const parts = (api.maxChars && t.length > api.maxChars) ? splitLongText(t, api.maxChars) : [t];
-      parts.forEach((p, pi) => units.push({ idx: pos, part: pi, total: parts.length, text: p }));
-    });
-    const chunks = chunkTexts(units.map((u) => u.text), api.batch, api.maxChars);
-
-    const chunkResults = await runPool(chunks.map((chunk) => async () => {
-      try {
-        const out = await LF_ENGINES.callEngine(prov, chunk, source, target);
-        return { ok: true, out };
-      } catch (e) {
-        return { ok: false, error: e && e.message ? e.message : String(e) };
+  try {
+    const answers = await waitForTranslations(missed.map(({ entry }) => entry), signal);
+    if (!answers || signal?.aborted) return cancelled;
+    missed.forEach(({ i, key }, pos) => {
+      const { value } = answers[pos];
+      results[i] = value;
+      if (value == null) failed++;
+      else {
+        fetched++;
+        cache?.set(key, value, maxEntries);
       }
-    }), prov.type === 'openai' ? Math.min(2, perLane) : perLane);
-
-    // 汇编（长文多片聚合、任一片缺失即判废）在纯函数里，见 shared/translate-core.js
-    const asm = assembleResults({
-      units,
-      chunkSizes: chunks.map((c) => c.length),
-      chunkResults,
-      count: needIdx.length
     });
-    fetched = asm.fetched;
-    failed = asm.failed;
-
-    needIdx.forEach((origIdx, pos) => {
-      const val = asm.values[pos];
-      results[origIdx] = val;
-      // 切分后的原文整体入缓存：同一段长文下次直接命中，不再重复切分请求
-      if (val != null && cache) cache.set(cacheKey(prov, source, target, texts[origIdx]), val);
-    });
-
-    if (cache && fetched) scheduleCacheSave();
-    if (fetched === 0 && asm.firstError) {
-      return { ok: false, error: asm.firstError, results: null };
+    if (failed && failed === texts.length) {
+      return { ok: false, error: answers.find((item) => item.error)?.error || '引擎未返回有效译文', results: null };
+    }
+  } finally {
+    for (const { entry } of missed) {
+      entry.readers--;
+      if (--entry.batch.readers || !signal?.aborted) continue;
+      for (const item of entry.batch.entries) if (pendingTexts.get(item.identity) === item) pendingTexts.delete(item.identity);
+      entry.batch.controller.abort();
     }
   }
 
@@ -231,7 +173,7 @@ async function translateTexts(texts, overrideProvider, opts) {
       provider: prov.name,
       model: prov.model || '',
       total: texts.length,
-      cacheHits: texts.length - needIdx.length,
+      cacheHits: texts.length - missed.length,
       fetched, failed
     }
   };
@@ -242,32 +184,67 @@ async function translateTexts(texts, overrideProvider, opts) {
 /* 直播中的标签页：存 chrome.storage.session，避免 Service Worker 休眠后状态丢失 */
 const LIVE_KEY = 'lf:live';
 
-/**
- * 同一标签页的字幕任务串行执行。
- * offscreen 已按分片序号顺序发送，但每条翻译耗时不同——并发执行会让后一片先翻完、
- * 先推给页面，字幕就倒序了。这里按 tabId 排成 Promise 链，顺序与分片顺序一致。
- */
-const asrChains = new Map();
+const MAX_LIVE_WAITING = 2;
+const MAX_LIVE_WAIT_MS = 12000;
+const MAX_LIVE_TRANSLATION_MS = 30000;
+const asrQueues = new Map();
+const liveTranslations = new Map();
+const pendingPageTranslations = new Set();
 
-function queueAsr(tabId, task) {
-  const prev = asrChains.get(tabId) || Promise.resolve();
-  const next = prev.then(task, task).catch((e) => {
-    console.log('[LF-BG] 字幕任务异常：' + ((e && e.message) || String(e)));
+function discardAsrQueue(tabId, gen) {
+  const queue = asrQueues.get(tabId);
+  if (!queue || (gen && gen !== queue.gen)) return;
+  asrQueues.delete(tabId);
+  queue.waiting.splice(0).forEach((item) => { clearTimeout(item.timer); item.resolve(false); });
+}
+
+function queueAsr(tabId, gen, receivedAt, task) {
+  let queue = asrQueues.get(tabId);
+  if (!queue || queue.gen !== gen) {
+    discardAsrQueue(tabId);
+    queue = { gen, running: false, waiting: [] };
+    asrQueues.set(tabId, queue);
+  }
+  const expire = (item) => {
+    const index = queue.waiting.indexOf(item);
+    if (index !== -1) queue.waiting.splice(index, 1);
+    clearTimeout(item.timer);
+    item.resolve(false);
+  };
+  const pump = async () => {
+    if (queue.running) return;
+    queue.running = true;
+    while (queue.waiting.length) {
+      const item = queue.waiting.shift();
+      clearTimeout(item.timer);
+      try { item.resolve(Date.now() < item.expires && Boolean(await item.task())); }
+      catch (error) { liveLog(tabId, '字幕任务未完成'); item.resolve(false); }
+    }
+    queue.running = false;
+    if (asrQueues.get(tabId) === queue) asrQueues.delete(tabId);
+  };
+  return new Promise((resolve) => {
+    if (queue.waiting.length >= MAX_LIVE_WAITING) expire(queue.waiting[0]);
+    const expires = receivedAt + MAX_LIVE_WAIT_MS;
+    const item = { task, expires, resolve, timer: setTimeout(() => expire(item), Math.max(0, expires - Date.now())) };
+    queue.waiting.push(item);
+    pump();
   });
-  asrChains.set(tabId, next);
-  next.then(() => { if (asrChains.get(tabId) === next) asrChains.delete(tabId); });
-  return next;
 }
 
 async function readLive() {
-  try {
-    const o = await chrome.storage.session.get(LIVE_KEY);
-    return (o && o[LIVE_KEY]) || {};
-  } catch (e) { return {}; }
+  const o = await chrome.storage.session.get(LIVE_KEY);
+  return o[LIVE_KEY] || {};
 }
 
-async function writeLive(map) {
-  try { await chrome.storage.session.set({ [LIVE_KEY]: map }); } catch (e) { /* noop */ }
+let liveWrites = Promise.resolve();
+function updateLive(update) {
+  const operation = liveWrites.then(async () => {
+    const live = { ...await readLive() };
+    if (update(live)) await chrome.storage.session.set({ [LIVE_KEY]: live });
+  });
+  liveWrites = operation.catch(() => {});
+  return operation;
 }
 
 /**
@@ -291,15 +268,28 @@ async function hasOffscreenDocument() {
   } catch (e) { return false; }
 }
 
-async function ensureOffscreen() {
-  const has = await hasOffscreenDocument();
-  if (!has) {
-    await chrome.offscreen.createDocument({
-      url: 'offscreen/offscreen.html',
-      reasons: ['USER_MEDIA'],
-      justification: '捕获标签页音频，用于直播语音实时转写与翻译字幕'
-    });
+let creatingOffscreen;
+function ensureOffscreen() {
+  if (!creatingOffscreen) {
+    creatingOffscreen = (async () => {
+      if (await hasOffscreenDocument()) return;
+      await chrome.offscreen.createDocument({
+        url: 'offscreen/offscreen.html',
+        reasons: ['USER_MEDIA'],
+        justification: '捕获标签页音频，用于直播语音实时转写与翻译字幕'
+      });
+    })().finally(() => { creatingOffscreen = undefined; });
   }
+  return creatingOffscreen;
+}
+
+function sendOffscreen(message) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(message, (response) => {
+      const error = chrome.runtime.lastError;
+      resolve(response || { ok: false, error: error && error.message });
+    });
+  });
 }
 
 function notifyTab(tabId, msg) {
@@ -308,17 +298,8 @@ function notifyTab(tabId, msg) {
   } catch (e) { /* noop */ }
 }
 
-/**
- * 直播链路日志：打到 SW console 并转发到直播页 console（lf:liveLog），
- * 与 offscreen 的 [LF-OFF] 日志在直播页 DevTools 汇聚成完整链路（前缀 [LF-BG]）。
- */
-function liveLog(tabId, step, data) {
-  let line = '[LF-BG] ' + step;
-  if (data !== undefined) {
-    line += ' ' + (typeof data === 'string' ? data : JSON.stringify(data));
-  }
-  console.log(line);
-  if (tabId != null) notifyTab(tabId, { type: 'lf:liveLog', line });
+function liveLog(tabId, step) {
+  console.log('[LF-BG] 直播标签页 ' + tabId + ' · ' + step);
 }
 
 /* ============================== 直播转写消息（分片结果：一段一段显示、一段一段翻译） ============================== */
@@ -328,8 +309,8 @@ function liveLog(tabId, step, data) {
  * 优先消息显式传入（弹窗/右键菜单），其次 sender.tab（内容脚本），最后取当前活动标签页。
  */
 async function resolveTabId(sender, msg) {
-  if (msg && typeof msg.tabId === 'number') return msg.tabId;
   if (sender && sender.tab && sender.tab.id != null) return sender.tab.id;
+  if (msg && Number.isInteger(msg.tabId) && msg.tabId >= 0) return msg.tabId;
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     return (tabs && tabs[0] && tabs[0].id != null) ? tabs[0].id : null;
@@ -357,11 +338,12 @@ function captureErrorInfo(raw) {
   if (/Chrome pages|chrome:\/\//i.test(s)) {
     return { code: 'internalPage', error: '浏览器内部页面（chrome:// 等）无法捕获声音，请在普通网页上使用' };
   }
-  return { code: 'unknown', error: s };
+  return { code: 'unknown', error: '浏览器未能授权捕获当前标签页的音频' };
 }
 
 /* 并发启动锁：防止弹窗与快捷键同时触发导致双重捕获（第二次会报 active stream） */
-const startingLive = new Set();
+const startingLive = new Map();
+const stoppingLive = new Map();
 
 /**
  * 针对指定标签页启动直播字幕（含并发锁）。
@@ -369,30 +351,40 @@ const startingLive = new Set();
  * 内容脚本发起的调用不满足 tabCapture 的「唤起」要求。
  */
 async function startLiveForTab(tabId) {
-  // 并发锁：弹窗与快捷键同时触发时，第二次直接拒绝而不是双重捕获报错
-  if (startingLive.has(tabId)) return { ok: false, error: '正在启动直播翻译，请勿重复操作' };
-  startingLive.add(tabId);
+  if (startingLive.has(tabId) || stoppingLive.has(tabId)) {
+    return { ok: false, error: '正在启动或停止直播翻译，请勿重复操作' };
+  }
+  const attempt = { gen: crypto.randomUUID(), cancelled: false, sent: false, started: false, url: '' };
+  startingLive.set(tabId, attempt);
   try {
-    return await startLiveForTabInner(tabId);
+    return await startLiveForTabInner(tabId, attempt);
+  } catch (error) {
+    return { ok: false, error: error.message };
   } finally {
-    startingLive.delete(tabId);
+    if (attempt.sent && !attempt.started) {
+      try { await sendOffscreen({ type: 'lf:off:stop', tabId, gen: attempt.gen }); } catch (error) {
+        liveLog(tabId, '启动失败后的捕获清理未能确认');
+      }
+    }
+    if (startingLive.get(tabId) === attempt) startingLive.delete(tabId);
   }
 }
 
-async function startLiveForTabInner(tabId) {
+async function startLiveForTabInner(tabId, attempt) {
+  const { gen } = attempt;
+  const cancelled = { ok: false, error: '启动已取消' };
   const live = await readLive();
   if (live[tabId]) return { ok: false, error: '本页直播翻译已在进行中' };
 
+  const tab = await chrome.tabs.get(tabId);
+  attempt.url = tab.url;
   const settings = await getSettings();
+  if (attempt.cancelled) return cancelled;
+  if (LF_IS_BLOCKED_SITE(settings, attempt.url)) return { ok: false, error: '此站点已禁用 BPFlow' };
   // 双配置（阿里云百炼 / OpenAI 兼容）→ 解析出运行时扁平配置：
   // 百炼侧按所选模型自动推导 protocol / baseUrl / sampleRate
   let voice = LF_RESOLVE_VOICE(settings.voice);
-  liveLog(tabId, '开始启动直播翻译：转写引擎 ' + (voice.engine === 'bailian' ? '阿里云百炼' : 'OpenAI 兼容')
-    + ' ' + (voice.baseUrl || '(未配置)')
-    + '，protocol=' + (voice.protocol || 'openai') + '，model=' + (voice.model || '(默认)')
-    // 日志会经 lf:liveLog 转发到直播页 console：不打印 Key 的任何片段，
-    // 只要「有没有配 / 多长」就够定位问题（用户截图排障时不会顺带泄露末四位）
-    + '，apiKey=' + (voice.apiKey ? '已配置（' + String(voice.apiKey).length + ' 字符）' : '未填写'));
+  liveLog(tabId, '启动直播转写');
   if (!voice.baseUrl) {
     liveLog(tabId, '启动中止：未配置转写引擎 baseUrl');
     return { ok: false, error: '请先在 设置 → 视频直播 中配置语音转写引擎' };
@@ -409,7 +401,7 @@ async function startLiveForTabInner(tabId) {
   // 接口地址安全校验：远程必须 https，否则 Key 与录音数据会明文外发
   const ep = LF_VALIDATE_ENDPOINT(voice.baseUrl);
   if (!ep.ok) {
-    liveLog(tabId, '启动中止：接口地址不合规（' + ep.error + '）');
+    liveLog(tabId, '启动中止：接口地址不合规');
     return { ok: false, error: '语音转写接口地址不安全：' + ep.error };
   }
   if (!voice.apiKey && !ep.local) {
@@ -418,10 +410,8 @@ async function startLiveForTabInner(tabId) {
   }
 
   await ensureOffscreen();
+  if (attempt.cancelled) return cancelled;
   liveLog(tabId, 'offscreen 文档就绪');
-
-  // 会话代号：随消息贯穿 offscreen → 后台，用于丢弃「停止后才返回」的迟到转写结果
-  const gen = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
   let streamId;
   try {
@@ -435,43 +425,65 @@ async function startLiveForTabInner(tabId) {
     liveLog(tabId, '已获取页面音频捕获授权（MediaStreamId）');
   } catch (e) {
     const info = captureErrorInfo(e && e.message);
-    liveLog(tabId, '音频捕获授权失败：' + ((e && e.message) || String(e)));
+    liveLog(tabId, '音频捕获授权失败（' + info.code + '）');
     return { ok: false, code: info.code, error: info.error };
   }
 
-  const r = await new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: 'lf:off:start', tabId, streamId, voice, gen },
-      (res) => { void chrome.runtime.lastError; resolve(res || null); });
-  });
-  liveLog(tabId, 'offscreen 捕获结果：' + JSON.stringify(r));
-  if (!r || !r.ok) {
-    return { ok: false, error: (r && r.error) || '音频捕获失败' };
-  }
+  if (attempt.cancelled) return cancelled;
+  attempt.sent = true;
+  const r = await sendOffscreen({ type: 'lf:off:start', tabId, streamId, voice, gen });
+  if (attempt.cancelled) return cancelled;
+  if (!r.ok) return { ok: false, error: r.error || '音频捕获失败' };
 
-  live[tabId] = { gen, at: Date.now() };
-  await writeLive(live);
+  await updateLive((current) => {
+    if (attempt.cancelled) return false;
+    current[tabId] = { gen, url: attempt.url, at: Date.now() };
+    return true;
+  });
+  if (attempt.cancelled) return cancelled;
+  attempt.started = true;
   notifyTab(tabId, { type: 'lf:liveStarted', gen });
-  liveLog(tabId, '直播翻译已启动 ✓（每 5 秒一片：录音→转写→翻译→上屏，日志见本页 F12 Console）');
+  liveLog(tabId, '直播翻译已启动');
   return { ok: true };
 }
 
-async function stopLive(tabId) {
-  liveLog(tabId, '停止直播翻译');
-  const live = await readLive();
-  delete live[tabId];
-  await writeLive(live);
-  try {
-    await new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type: 'lf:off:stop', tabId },
-        () => { void chrome.runtime.lastError; resolve(); });
-    });
-  } catch (e) { /* noop */ }
-  notifyTab(tabId, { type: 'lf:liveEnd' });
+function stopLive(tabId) {
+  if (stoppingLive.has(tabId)) return stoppingLive.get(tabId);
+  const pending = startingLive.get(tabId);
+  if (pending) pending.cancelled = true;
+  liveTranslations.get(tabId)?.controller.abort();
+  discardAsrQueue(tabId);
+  const operation = (async () => {
+    liveLog(tabId, '停止直播翻译');
+    const response = await sendOffscreen({ type: 'lf:off:stop', tabId });
+    if (!response.ok && await hasOffscreenDocument()) throw new Error(response.error || '未能确认音频捕获已停止');
+    await endLiveSession(tabId);
+  })().finally(() => { stoppingLive.delete(tabId); });
+  stoppingLive.set(tabId, operation);
+  return operation;
+}
+
+async function endLiveSession(tabId, gen, error) {
+  discardAsrQueue(tabId, gen);
+  const inFlight = liveTranslations.get(tabId);
+  if (inFlight && (!gen || inFlight.gen === gen)) inFlight.controller.abort();
+  const pending = startingLive.get(tabId);
+  const pendingMatch = pending && (!gen || gen === pending.gen);
+  if (pendingMatch) pending.cancelled = true;
+  let removed;
+  await updateLive((live) => {
+    const current = live[tabId];
+    if (!current || (gen && gen !== current.gen)) return false;
+    removed = current;
+    delete live[tabId];
+    return true;
+  });
+  if (removed || pendingMatch) notifyTab(tabId, { type: 'lf:liveEnd', gen: gen || (removed && removed.gen) || pending.gen, error });
 }
 
 async function toggleLiveForTab(tabId) {
   const live = await readLive();
-  if (live[tabId]) {
+  if (live[tabId] || startingLive.has(tabId)) {
     await stopLive(tabId);
     return { ok: true, live: false };
   }
@@ -480,9 +492,35 @@ async function toggleLiveForTab(tabId) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  readLive().then((live) => {
-    if (live[tabId]) stopLive(tabId);
-  });
+  const check = async () => {
+    if (startingLive.has(tabId) || (await readLive())[tabId]) await stopLive(tabId);
+  };
+  check().catch(() => console.warn('[LF-BG] 标签页捕获清理失败'));
+});
+
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (!change.url) return;
+  getPublicSettings().then((settings) => {
+    if (LF_IS_BLOCKED_SITE(settings, change.url)) return stopLive(tabId);
+  }).catch(() => console.warn('[LF-BG] 标签页策略检查失败'));
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'sync' || !changes.settings) return;
+  const settings = changes.settings.newValue;
+  LF_TRANSLATION_QUEUE.setLimit(settings?.advanced?.concurrency);
+  for (const job of pendingPageTranslations) {
+    if (job.urls.some((url) => LF_IS_BLOCKED_SITE(settings, url))) job.controller.abort();
+  }
+  readLive().then(async (live) => {
+    const sessions = new Map(Object.entries(live).map(([id, session]) => [Number(id), session]));
+    for (const [id, attempt] of startingLive) sessions.set(id, attempt);
+    const stops = [];
+    for (const [id, session] of sessions) {
+      if (LF_IS_BLOCKED_SITE(settings, session.url)) stops.push(stopLive(id));
+    }
+    await Promise.all(stops);
+  }).catch(() => console.warn('[LF-BG] 站点禁用后的捕获清理失败'));
 });
 
 /**
@@ -497,7 +535,16 @@ async function cleanupStaleLive() {
     if (!ids.length) return;
     const hasOffscreen = await hasOffscreenDocument();
     if (!hasOffscreen) {
-      await writeLive({});
+      await updateLive((current) => {
+        let removed = false;
+        for (const id of ids) {
+          if (current[id] && current[id].gen === live[id].gen) {
+            delete current[id];
+            removed = true;
+          }
+        }
+        return removed;
+      });
       console.log('[LF-BG] 启动清理：回收残留直播状态 ' + ids.join(','));
     }
   } catch (e) { /* noop */ }
@@ -506,29 +553,101 @@ cleanupStaleLive();
 
 /* ============================== 消息路由 ============================== */
 
+const MESSAGE_ROLES = {
+  'lf:translate': ['page'], 'lf:getSettings': ['page', 'popup'], 'lf:patchSettings': ['page', 'popup'],
+  'lf:getEditableSettings': ['options'], 'lf:saveSettings': ['options'], 'lf:testProvider': ['options'],
+  'lf:cacheStats': ['options'], 'lf:clearCache': ['options'], 'lf:openOptions': ['page'],
+  'lf:startLive': ['page', 'popup'], 'lf:toggleLive': ['popup'],
+  'lf:stopLive': ['page', 'popup'], 'lf:liveStatus': ['page', 'popup'],
+  'lf:asrResult': ['offscreen'], 'lf:off:stopped': ['offscreen'], 'lf:off:notice': ['offscreen']
+};
+
+function messageRole(sender) {
+  if (sender?.id !== chrome.runtime.id) return '';
+  if (sender.url === chrome.runtime.getURL('options/options.html')) return 'options';
+  if (!sender.tab && sender.url === chrome.runtime.getURL('popup/popup.html')) return 'popup';
+  if (!sender.tab && sender.url === chrome.runtime.getURL('offscreen/offscreen.html')) return 'offscreen';
+  if (Number.isSafeInteger(sender.tab?.id) && sender.frameId === 0 && /^(https?|file):/.test(sender.url)) return 'page';
+  return '';
+}
+
+function validMessage(msg, role) {
+  const string = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max;
+  const tabId = (id) => Number.isSafeInteger(id) && id >= 0;
+  const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
+  if (role === 'offscreen' && !(tabId(msg.tabId) && string(msg.gen, 80))) return false;
+  switch (msg.type) {
+    case 'lf:translate':
+      return Array.isArray(msg.texts) && msg.texts.length > 0 && msg.texts.length <= 16
+        && msg.texts.every((text) => string(text, 16000) && text.trim())
+        && (msg.lanes === undefined || [1, 2].includes(msg.lanes))
+        && (msg.lane === undefined || (Number.isInteger(msg.lane) && msg.lane >= 0 && msg.lane < (msg.lanes || 1)));
+    case 'lf:patchSettings':
+      return object(msg.patch) && Object.entries(msg.patch).every(([key, value]) => {
+        if (key === 'siteAuto') return role === 'page' && typeof value === 'boolean';
+        if (key === 'displayMode') return ['bilingual', 'replace', 'hover'].includes(value);
+        if (key === 'targetLang' || (key === 'sourceLang' && role === 'popup')) {
+          return string(value, 24) && /^[a-z][a-z0-9-]+$/i.test(value) && (key === 'sourceLang' || value !== 'auto');
+        }
+        return key === 'activeProviderId' && role === 'popup' && string(value, 96);
+      });
+    case 'lf:saveSettings': return object(msg.baseline) && object(msg.settings) && Array.isArray(msg.settings.providers);
+    case 'lf:testProvider': return string(msg.providerId, 96);
+    case 'lf:startLive': case 'lf:toggleLive': case 'lf:stopLive': case 'lf:liveStatus':
+      return msg.tabId === undefined || tabId(msg.tabId);
+    case 'lf:asrResult': return string(msg.text, 12000) && msg.text.trim() && Number.isFinite(msg.speechAt) && msg.speechAt > 0;
+    case 'lf:off:stopped': return msg.error === undefined || string(msg.error, 500);
+    case 'lf:off:notice': return ['info', 'error'].includes(msg.level) && string(msg.text, 500);
+    default: return true;
+  }
+}
+
+async function translateFromPage(msg, sender) {
+  const job = { urls: [sender.url, sender.tab && sender.tab.url], controller: new AbortController() };
+  pendingPageTranslations.add(job);
+  try {
+    const settings = await getSettings();
+    if (job.controller.signal.aborted || job.urls.some((url) => LF_IS_BLOCKED_SITE(settings, url))) {
+      return { ok: false, error: '此站点已禁用 BPFlow' };
+    }
+    return await translateTexts(msg.texts, null, {
+      lanes: msg.lanes, lane: msg.lane, settings, signal: job.controller.signal
+    });
+  } finally {
+    pendingPageTranslations.delete(job);
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg.type !== 'string' || ['lf:off:start', 'lf:off:stop'].includes(msg.type)) return false;
   (async () => {
     try {
-      switch (msg && msg.type) {
+      const role = messageRole(sender);
+      if (!Object.hasOwn(MESSAGE_ROLES, msg.type) || !MESSAGE_ROLES[msg.type].includes(role)) {
+        sendResponse({ ok: false, error: '消息来源不受信任' });
+        return;
+      }
+      if (!validMessage(msg, role)) return sendResponse({ ok: false, error: '消息格式无效' });
+      switch (msg.type) {
         case 'lf:translate': {
-          const texts = (msg.texts || []).filter((t) => typeof t === 'string' && t.trim());
-          if (!texts.length) return sendResponse({ ok: true, results: [], stats: { total: 0 } });
-          // 防御性截断（内容脚本单批最多 16 条，正常到不了）：真被截断要在响应里说明，
-          // 否则调用方会以为「整批都翻完了」
-          const truncated = texts.length > 2000;
-          if (truncated) texts.length = 2000;
-          // 内容脚本用窗口并发时一次会有多批在飞：按车道数分摊池大小，
-          // 保证总并发仍是用户在「高级设置」里选的那个值（否则会被放大成 N 倍）
-          const r = await translateTexts(texts, null, { lanes: msg.lanes, lane: msg.lane });
-          sendResponse(truncated ? Object.assign({}, r, { truncated: true }) : r);
+          sendResponse(await translateFromPage(msg, sender));
           break;
         }
         case 'lf:getSettings': {
-          // 内容脚本 / 弹窗只拿公开设置：其中绝不含 apiKey（密钥在 storage.local）
-          // 必须先跑一次密钥迁移：调用方拿到的是「无密钥副本」，随后会把它整体写回 sync，
-          // 老版本升级后若先打开弹窗改个语言，未迁移就等于把旧密钥永久抹掉。
-          const pub = await migrateSecretsOnce(await readPublicSettings());
-          sendResponse({ ok: true, settings: LF_SPLIT_SECRETS(pub).pub });
+          sendResponse({ ok: true, settings: await getPublicSettings() });
+          break;
+        }
+        case 'lf:getEditableSettings': {
+          sendResponse({ ok: true, settings: await getSettings() });
+          break;
+        }
+        case 'lf:saveSettings': {
+          const { baseline, settings } = msg;
+          sendResponse({ ok: true, settings: await editSettings(baseline, settings, msg.replaceCredentials === true) });
+          break;
+        }
+        case 'lf:patchSettings': {
+          sendResponse({ ok: true, settings: await patchPublicSettings(msg.patch, sender) });
           break;
         }
         case 'lf:testProvider': {
@@ -537,7 +656,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!prov) return sendResponse({ ok: false, error: '未找到该引擎' });
           const t0 = Date.now();
           // 必须绕缓存：否则改完配置点「测试」会直接返回旧译文，造成"测试通过"的假象
-          const r = await translateTexts(['Hello! This is a connection test.'], prov, { bypassCache: true });
+          const r = await translateTexts(['Hello! This is a connection test.'], prov, { bypassCache: true, settings });
           const ms = Date.now() - t0;
           if (r.ok && r.results && r.results[0]) {
             sendResponse({ ok: true, sample: r.results[0], ms });
@@ -551,13 +670,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: true });
           break;
         case 'lf:cacheStats': {
-          const c = await loadCache();
+          const c = await LF_CACHE.load(cacheLimit(await getPublicSettings()));
           sendResponse({ ok: true, size: c.size });
           break;
         }
         case 'lf:clearCache':
-          _cache = new Map();
-          await chrome.storage.local.remove('lf:cache');
+          await LF_CACHE.clear();
           sendResponse({ ok: true });
           break;
         case 'lf:startLive': {
@@ -581,68 +699,73 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'lf:liveStatus': {
           const tid = await resolveTabId(sender, msg);
           const live = await readLive();
-          sendResponse({ ok: true, live: tid != null && !!live[tid] });
+          const current = tid != null && live[tid];
+          sendResponse({ ok: true, live: !!current, gen: current ? current.gen : undefined });
           break;
         }
         case 'lf:asrResult': {
           // 来自 offscreen：分片转写文本 → 翻译 → 推送到页面滚动字幕（一段一段显示、一段一段翻译）
           const tabId = msg.tabId;
-          const text = String(msg.text || '').trim();
-          if (!tabId || !text) break;
+          const text = msg.text.trim();
+          const receivedAt = Date.now();
           const liveNow = await readLive();
           const cur = liveNow[tabId];
           // 会话已停止（或被新一轮直播取代）→ 丢弃迟到结果，避免「停止后仍在出字幕」
-          if (!cur || (msg.gen && cur.gen && msg.gen !== cur.gen)) {
+          if (!cur || msg.gen !== cur.gen || stoppingLive.has(tabId)) {
             liveLog(tabId, '丢弃迟到转写结果（会话已结束或已更换）');
             sendResponse({ ok: false, dropped: true });
             break;
           }
           // 串行处理：保证「先录制的分片先上屏」，同时天然限制同一标签页的翻译并发
-          await queueAsr(tabId, async () => {
+          const delivered = await queueAsr(tabId, msg.gen, receivedAt, async () => {
             const before = await readLive();
             const c0 = before[tabId];
-            if (!c0 || (msg.gen && c0.gen && msg.gen !== c0.gen)) {
+            if (!c0 || msg.gen !== c0.gen || stoppingLive.has(tabId)) {
               liveLog(tabId, '排队期间会话已结束，丢弃该条字幕');
               return;
             }
-            liveLog(tabId, '收到转写文本：' + JSON.stringify(text.length > 120 ? text.slice(0, 120) + '…' : text));
-            const r = await translateTexts([text.slice(0, 1500)]);
+            const settings = await getSettings();
+            if (LF_IS_BLOCKED_SITE(settings, c0.url)) return;
+            const current = (await readLive())[tabId];
+            if (current?.gen !== msg.gen || stoppingLive.has(tabId)) return;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), Math.max(0, receivedAt + MAX_LIVE_TRANSLATION_MS - Date.now()));
+            liveTranslations.set(tabId, { gen: msg.gen, controller });
+            let r;
+            try {
+              r = await translateTexts([text.slice(0, 1500)], null, { settings, signal: controller.signal });
+            } finally {
+              clearTimeout(timer);
+              if (liveTranslations.get(tabId)?.controller === controller) liveTranslations.delete(tabId);
+            }
+            if (controller.signal.aborted) return;
             // 翻译期间用户可能已点停止：返回后再校验一次，宁可丢一条也不上屏
             const liveAfter = await readLive();
             const still = liveAfter[tabId];
-            if (!still || (msg.gen && still.gen && msg.gen !== still.gen)) {
+            if (!still || msg.gen !== still.gen || stoppingLive.has(tabId)) {
               liveLog(tabId, '翻译返回时会话已结束，丢弃该条字幕');
               return;
             }
             const translated = (r.ok && r.results && r.results[0] != null) ? r.results[0] : null;
-            if (translated != null) {
-              liveLog(tabId, '翻译成功（' + ((r.stats && r.stats.cacheHits) ? '缓存命中' : '实时请求，引擎=' + (r.stats && r.stats.engine))
-                + '）：' + JSON.stringify(translated.length > 120 ? translated.slice(0, 120) + '…' : translated));
-            } else {
-              liveLog(tabId, '翻译失败：' + ((r && r.error) || '引擎返回空结果'));
-            }
+            liveLog(tabId, (translated == null ? '字幕翻译失败' : '字幕翻译完成') + '，耗时 ' + (Date.now() - receivedAt) + 'ms');
             notifyTab(tabId, { type: 'lf:liveCaption', original: text, translated, speechAt: msg.speechAt, gen: msg.gen });
+            return true;
           });
-          sendResponse({ ok: true });
+          sendResponse(delivered ? { ok: true } : { ok: false, dropped: true });
           break;
         }
         case 'lf:off:stopped': {
-          // offscreen 侧流已结束（标签页跳转等）
-          const live = await readLive();
-          delete live[msg.tabId];
-          await writeLive(live);
-          notifyTab(msg.tabId, { type: 'lf:liveEnd' });
-          break;
-        }
-        case 'lf:off:notice': {
-          // offscreen 的运行状态 / 错误提示，转发到页面显示
-          notifyTab(msg.tabId, { type: 'lf:liveNotice', level: msg.level || 'info', text: msg.text || '' });
+          await endLiveSession(msg.tabId, msg.gen, msg.error);
           sendResponse({ ok: true });
           break;
         }
-        case 'lf:off:log': {
-          // offscreen 的链路日志，转发到页面 console（与 [LF-BG] 汇聚成完整链路）
-          notifyTab(msg.tabId, { type: 'lf:liveLog', line: msg.line || '' });
+        case 'lf:off:notice': {
+          const pending = startingLive.get(msg.tabId);
+          const current = (await readLive())[msg.tabId];
+          if (stoppingLive.has(msg.tabId) || (current?.gen !== msg.gen && (pending?.gen !== msg.gen || pending.cancelled))) {
+            return sendResponse({ ok: false, dropped: true });
+          }
+          notifyTab(msg.tabId, { type: 'lf:liveNotice', gen: msg.gen, level: msg.level, text: msg.text });
           sendResponse({ ok: true });
           break;
         }
@@ -682,12 +805,7 @@ chrome.commands.onCommand.addListener(async (command) => {
   }
 });
 
-chrome.runtime.onInstalled.addListener(async () => {
-  // 初始化默认设置（只写公开部分，密钥留给 storage.local）
-  const o = await chrome.storage.sync.get('settings');
-  if (!o || !o.settings) {
-    await chrome.storage.sync.set({ settings: LF_SPLIT_SECRETS(LF_DEFAULTS).pub });
-  }
+chrome.runtime.onInstalled.addListener(() => {
   // 右键菜单：划词翻译 + 直播字幕
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({

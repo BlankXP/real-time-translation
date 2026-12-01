@@ -45,7 +45,8 @@ test('humanError 把常见状态码翻成可执行提示', () => {
   assert.match(humanError(429, {}), /请求过于频繁/);
   assert.match(humanError(404, {}), /接口地址或模型名不存在/);
   assert.match(humanError(503, {}), /暂时不可用/);
-  assert.match(humanError(400, 'boom'), /HTTP 400 — boom/);
+  assert.match(humanError(400, 'private marker'), /HTTP 400/);
+  assert.doesNotMatch(humanError(400, 'private marker'), /private marker/);
 });
 
 test('extractJsonArray 容忍围栏与前后废话', () => {
@@ -109,7 +110,25 @@ test('OpenAI 兼容：正常返回等长数组', async () => {
   });
 });
 
-test('OpenAI 兼容：数量不一致时按行兜底，仍不一致才报错', async () => {
+test('OpenAI 兼容：空字符串、null、对象和错位的 JSON 数组不会被当成译文', async () => {
+  const provider = { type: 'openai', baseUrl: 'https://api.example.test/v1', model: 'test' };
+  for (const item of ['', '  ', null, { text: 'wrong shape' }]) {
+    const payload = { choices: [{ message: { content: JSON.stringify([item]) } }] };
+    await withFetch(payload, 200, () => assert.rejects(callEngine(provider, ['original'], 'en', 'zh-CN'), /空译文或格式异常/));
+  }
+  await withFetch({ choices: [{ message: { content: '["only one"]' } }] }, 200,
+    () => assert.rejects(callEngine(provider, ['first', 'second'], 'en', 'zh-CN'), /数量与输入不一致/));
+});
+
+test('OpenAI 兼容：损坏的 JSON 和非文本消息不会触发按行兜底', async () => {
+  const provider = { type: 'openai', baseUrl: 'https://api.example.test/v1', model: 'test' };
+  for (const content of ['["unfinished"', '{"bad": true}', { text: 'not a message string' }]) {
+    await withFetch({ choices: [{ message: { content } }] }, 200,
+      () => assert.rejects(callEngine(provider, ['original'], 'en', 'zh-CN'), /格式异常/));
+  }
+});
+
+test('OpenAI 兼容：非 JSON 格式按行兜底，数量仍不一致时报错', async () => {
   await withFetch({ choices: [{ message: { content: '1. 甲\n2. 乙' } }] }, 200, async () => {
     const out = await callEngine(
       { type: 'openai', baseUrl: 'https://api.x/v1', model: 'm' }, ['a', 'b'], 'auto', 'zh-CN'
@@ -126,8 +145,42 @@ test('OpenAI 兼容：数量不一致时按行兜底，仍不一致才报错', a
 
 test('各引擎上限表齐备（调度层依赖它切批）', () => {
   ['bing-free', 'google-free', 'mymemory', 'deepl', 'openai'].forEach((t) => {
-    assert.ok(API[t] && API[t].batch >= 1, '缺少引擎配置：' + t);
+    assert.ok(API[t] && API[t].batch >= 1 && API[t].maxSize > 0, '缺少引擎配置：' + t);
   });
+});
+
+test('MyMemory 按 UTF-8 字节切分，Google 按 URL 编码后长度切分', () => {
+  const { splitLongText } = LF_CORE;
+  const source = '译😀'.repeat(230);
+  const mm = API.mymemory;
+  const pieces = splitLongText(source, mm.maxSize, mm.measure);
+  assert.equal(pieces.join(''), source);
+  assert.ok(pieces.length > 1 && pieces.every((part) => Buffer.byteLength(part) <= 500));
+  const google = API['google-free'];
+  const encoded = splitLongText(source.repeat(2), google.maxSize, google.measure);
+  assert.equal(encoded.join(''), source.repeat(2));
+  assert.ok(encoded.length > 1 && encoded.every((part) => encodeURIComponent(part).length <= 7000));
+});
+
+test('DeepL 按序列化字节控制完整请求体，包括引号和控制字符的转义', async () => {
+  const provider = { type: 'deepl', apiKey: 'dummy' };
+  const { splitLongText, chunkTexts } = LF_CORE;
+  const { batch, maxSize, measure } = API.deepl;
+  const chunks = chunkTexts(splitLongText('"\u0001译'.repeat(26000), maxSize, measure), batch, maxSize, measure);
+  assert.ok(chunks.length > 1);
+  const originalFetch = globalThis.fetch;
+  let sent = 0;
+  globalThis.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    assert.ok(Buffer.byteLength(options.body) <= 112 * 1024);
+    sent++;
+    return { ok: true, text: async () => JSON.stringify({ translations: body.text.map(() => ({ text: 'ok' })) }) };
+  };
+  try {
+    for (const chunk of chunks) await callEngine(provider, chunk, 'en', 'zh-CN');
+    await assert.rejects(callEngine(provider, ['译'.repeat(40000)], 'en', 'zh-CN'), /请求体超出/);
+    assert.equal(sent, chunks.length);
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 /* ---------- 网络层错误文案 & 返回条数校验 ---------- */
@@ -162,8 +215,9 @@ test('humanFetchError：断网与超时都翻成可执行中文', () => {
   abort.name = 'AbortError';
   assert.match(humanFetchError(abort, 45000), /超时（45 秒无响应）/);
 
-  // 非通用文案（如证书错误）保留原文，便于排障
-  assert.match(humanFetchError(new Error('net::ERR_CERT_AUTHORITY_INVALID'), 20000), /ERR_CERT/);
+  const cert = humanFetchError(new Error('net::ERR_CERT_AUTHORITY_INVALID private marker'), 20000);
+  assert.match(cert, /证书验证失败/);
+  assert.doesNotMatch(cert, /private marker|ERR_CERT/);
 });
 
 test('fetchJSON：fetch 抛 TypeError 时不把英文原文抛给用户', async () => {

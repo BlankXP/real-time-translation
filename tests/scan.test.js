@@ -22,13 +22,21 @@ function descendants(node) {
 
 function mk(tag, children, attrs) {
   const node = {
+    nodeType: 1,
     tagName: tag.toUpperCase(),
     childNodes: children || [],
     parentElement: null,
     attributes: attrs || {},
     isContentEditable: false,
     textContent: '',
-    matches() { return BLOCKS.has(node.tagName); },
+    matches(sel) {
+      if (sel.includes('[aria-hidden="true"]')) {
+        return node.attributes['aria-hidden'] === 'true' || node.attributes.hidden !== undefined
+          || node.attributes['data-lf-skip'] !== undefined || node.attributes.translate === 'no'
+          || (tag === 'code' && sel.includes('code'));
+      }
+      return BLOCKS.has(node.tagName);
+    },
     querySelector() { return descendants(node).find((x) => BLOCKS.has(x.tagName)) || null; },
     querySelectorAll() { return descendants(node).filter((x) => BLOCKS.has(x.tagName)); },
     closest(sel) {
@@ -239,4 +247,34 @@ test('整页扫描：不传 limit 时返回全部可见块', () => {
   const blocks = [fakeBlock('a block', true), fakeBlock('b block', false), fakeBlock('c block', true)];
   const got = withDoc(blocks, () => globalThis.LF_SCAN.getUnits({}));
   assert.deepStrictEqual(got.map((b) => b.textContent), ['a block', 'c block']);
+});
+
+test('提交原文时排除被忽略的内联子树，整页和补翻使用同一提取规则', () => {
+  const text = (nodeValue) => ({ nodeType: 3, nodeValue });
+  const block = mk('p', [
+    text('开放'), mk('span', [text('文本 ')]), mk('span', [text('aria ')], { 'aria-hidden': 'true' }),
+    mk('span', [text('explicit ')], { 'data-lf-skip': '' }), mk('code', [text('code ')]),
+    mk('span', [text('hidden ')], { hidden: '' }), mk('span', [text('css ')], { cssHidden: true }),
+    mk('span', [text('inactive ')], { translate: 'no' }), text('结束')
+  ]);
+  block.isConnected = true;
+  block.getClientRects = () => [{}];
+  const prevStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => ({ display: el.attributes.cssHidden ? 'none' : 'inline' });
+  try {
+    assert.strictEqual(LF_SCAN.isUsableBlock(block), true);
+    assert.strictEqual(LF_SCAN.textOf(block), '开放文本 结束');
+  } finally { globalThis.getComputedStyle = prevStyle; }
+});
+
+test('关闭的 details 只提交可见摘要', () => {
+  const summary = mk('summary', [{ nodeType: 3, nodeValue: 'Visible summary' }]);
+  const details = mk('details', [summary, { nodeType: 3, nodeValue: 'Collapsed body' }]);
+  details.open = false;
+  details.children = [summary];
+  const prevStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ display: 'block' });
+  try {
+    assert.equal(LF_SCAN.textOf(details), 'Visible summary');
+  } finally { globalThis.getComputedStyle = prevStyle; }
 });

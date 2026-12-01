@@ -29,6 +29,7 @@
     /* ---- 悬浮球：一枚朱砂印 ---- */
     #lf-ball {
       position: fixed; width: 46px; height: 46px; border-radius: 50%;
+      border: 0;
       background: radial-gradient(circle at 32% 26%, #c14a3c 0%, #ab382c 45%, #93301f 100%);
       box-shadow:
         0 0 0 1px rgba(112, 32, 24, 0.55),
@@ -123,6 +124,9 @@
       width: 100%;
     }
     select:hover, select:focus { border-color: var(--line-2); }
+    button:focus-visible, select:focus-visible, input:focus-visible {
+      outline: 2px solid var(--seal); outline-offset: 2px;
+    }
     select option { background: var(--paper); color: var(--ink); }
 
     .seg { display: flex; background: var(--paper-2); border: 1px solid var(--line); border-radius: 8px; padding: 3px; gap: 3px; }

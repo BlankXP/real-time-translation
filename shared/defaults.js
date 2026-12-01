@@ -227,13 +227,10 @@
     if (Array.isArray(base) || Array.isArray(over) || over === null || typeof over !== 'object') {
       return over === undefined ? base : over;
     }
-    const out = {};
-    Object.keys(base).forEach((k) => { out[k] = base[k]; });
-    Object.keys(over).forEach((k) => {
-      if (k in out) out[k] = deepMerge(out[k], over[k]);
-      else out[k] = over[k];
-    });
-    return out;
+    const defaults = base && typeof base === 'object' ? base : {};
+    const keys = new Set([...Object.keys(defaults), ...Object.keys(over)]);
+    return Object.fromEntries([...keys].map((key) => [key, Object.hasOwn(over, key)
+      ? deepMerge(Object.hasOwn(defaults, key) ? defaults[key] : undefined, over[key]) : defaults[key]]));
   }
 
   /* ==================== 设置校验（导入 / 脏数据收敛） ==================== */
@@ -253,6 +250,22 @@
 
   function pickPath(obj, path) {
     return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
+  }
+
+  function normalizeHost(value) {
+    const text = String(value || '').trim();
+    if (!text) return '';
+    try {
+      const url = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(text) ? text : 'https://' + text);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
+      return url.hostname.replace(/\.$/, '').replace(/^www\./, '');
+    } catch (e) { return ''; }
+  }
+
+  function isBlockedSite(settings, address) {
+    const host = normalizeHost(address);
+    return !!host && Array.isArray(settings && settings.blacklist)
+      && settings.blacklist.some((entry) => normalizeHost(entry) === host);
   }
 
   function deepClone(v) { return JSON.parse(JSON.stringify(v)); }
@@ -295,7 +308,7 @@
     });
 
     // ---- providers：类型白名单 / id 去重 / 字段规范化 ----
-    const seenIds = {};
+    const seenIds = new Set();
     const provs = [];
     (Array.isArray(S.providers) ? S.providers : []).slice(0, 20).forEach((p, i) => {
       if (!p || typeof p !== 'object' || Array.isArray(p)) {
@@ -307,11 +320,13 @@
         return;
       }
       let id = typeof p.id === 'string' && p.id.trim() ? p.id.trim().slice(0, 64) : p.type + '-' + i;
-      if (seenIds[id]) {
-        id = id + '-' + i;
+      if (seenIds.has(id)) {
+        const base = id;
+        let suffix = i;
+        do { id = base + '-' + suffix++; } while (seenIds.has(id));
         fixes.push('providers[' + i + ']：id 重复，已改为 ' + id);
       }
-      seenIds[id] = 1;
+      seenIds.add(id);
       const q = {
         id,
         type: p.type,
@@ -379,15 +394,15 @@
     if (!S.quickLangs.length) S.quickLangs = deepClone(DEFAULTS.quickLangs);
 
     // ---- 站点规则 / 黑名单 ----
-    S.blacklist = (Array.isArray(S.blacklist) ? S.blacklist : [])
-      .filter((h) => typeof h === 'string' && h && h.length < 255)
-      .slice(0, 500);
+    S.blacklist = [...new Set((Array.isArray(S.blacklist) ? S.blacklist : [])
+      .filter((h) => typeof h === 'string').map(normalizeHost).filter(Boolean))].slice(0, 500);
 
     const rules = {};
     const rawRules = (S.siteRules && typeof S.siteRules === 'object') ? S.siteRules : {};
     Object.keys(rawRules).slice(0, 500).forEach((h) => {
       const r = rawRules[h];
-      if (typeof h === 'string' && h && r && typeof r === 'object') rules[h.slice(0, 255)] = { auto: !!r.auto };
+      const host = normalizeHost(h);
+      if (host && r && typeof r === 'object') rules[host] = { auto: !!r.auto };
     });
     S.siteRules = rules;
 
@@ -419,29 +434,44 @@
    * 拆出密钥，返回不含 apiKey 的公开设置副本。
    * @returns {{pub: object, secrets: {providers: object, voice: object}, hadKeys: boolean}}
    */
+  function secretScope(provider) {
+    if (!provider) return '';
+    let baseUrl = provider.baseUrl;
+    if (provider.type === 'deepl') {
+      baseUrl = provider.plan === 'pro' ? 'https://api.deepl.com' : 'https://api-free.deepl.com';
+    }
+    const endpoint = lfValidateEndpoint(baseUrl);
+    return endpoint.ok ? provider.type + ' ' + new URL(endpoint.url).origin : '';
+  }
+
+  function voiceSecretScope(voice, engine) {
+    const resolved = lfResolveVoice(Object.assign({}, voice, { engine }));
+    return secretScope({ type: 'voice:' + engine, baseUrl: resolved.baseUrl });
+  }
+
   function lfSplitSecrets(settings) {
-    const pub = deepClone(settings || {});
-    const secrets = { providers: {}, voice: {} };
+    const pub = lfMigrateSettings(deepClone(settings || {}));
+    const secrets = { providers: Object.create(null), voice: {} };
     let hadKeys = false;
+    const split = (config, scope, entries, id) => {
+      if (config.apiKey) {
+        hadKeys = true;
+        if (scope && typeof config.apiKey === 'string') {
+          entries[id] = { scope, key: config.apiKey };
+        }
+      }
+      delete config.apiKey;
+    };
     if (Array.isArray(pub.providers)) {
       pub.providers.forEach((p) => {
         if (!p || typeof p !== 'object') return;
-        if (typeof p.apiKey === 'string' && p.apiKey) {
-          secrets.providers[p.id] = p.apiKey;
-          hadKeys = true;
-        }
-        delete p.apiKey;
+        split(p, secretScope(p), secrets.providers, p.id);
       });
     }
     const v = pub.voice;
     if (v && typeof v === 'object') {
-      if (v.bailian && typeof v.bailian === 'object') {
-        if (v.bailian.apiKey) { secrets.voice.bailian = v.bailian.apiKey; hadKeys = true; }
-        delete v.bailian.apiKey;
-      }
-      if (v.openai && typeof v.openai === 'object') {
-        if (v.openai.apiKey) { secrets.voice.openai = v.openai.apiKey; hadKeys = true; }
-        delete v.openai.apiKey;
+      for (const engine of ['bailian', 'openai']) {
+        if (v[engine] && typeof v[engine] === 'object') split(v[engine], voiceSecretScope(v, engine), secrets.voice, engine);
       }
     }
     return { pub, secrets, hadKeys };
@@ -452,15 +482,23 @@
     const out = deepClone(settings || {});
     const s = secrets || {};
     const sp = s.providers || {};
+    const apply = (config, scope, entry) => {
+      if (scope && entry && entry.scope === scope && typeof entry.key === 'string' && entry.key) {
+        config.apiKey = entry.key;
+      }
+    };
     if (Array.isArray(out.providers)) {
       out.providers.forEach((p) => {
-        if (p && p.id && typeof sp[p.id] === 'string' && sp[p.id]) p.apiKey = sp[p.id];
+        if (p && p.id && Object.hasOwn(sp, p.id)) apply(p, secretScope(p), sp[p.id]);
       });
     }
     if (out.voice && typeof out.voice === 'object') {
       const sv = s.voice || {};
-      if (out.voice.bailian && typeof out.voice.bailian === 'object' && sv.bailian) out.voice.bailian.apiKey = sv.bailian;
-      if (out.voice.openai && typeof out.voice.openai === 'object' && sv.openai) out.voice.openai.apiKey = sv.openai;
+      for (const engine of ['bailian', 'openai']) {
+        if (out.voice[engine] && typeof out.voice[engine] === 'object') {
+          apply(out.voice[engine], voiceSecretScope(out.voice, engine), sv[engine]);
+        }
+      }
     }
     return out;
   }
@@ -469,12 +507,10 @@
   function lfMergeSecrets(base, over) {
     const a = base || {};
     const b = over || {};
-    const pick = (x, y) => {
-      const out = {};
-      Object.keys(x || {}).forEach((k) => { if (x[k]) out[k] = x[k]; });
-      Object.keys(y || {}).forEach((k) => { if (y[k]) out[k] = y[k]; });
-      return out;
-    };
+    const pick = (x, y) => Object.fromEntries([
+      ...Object.entries(x || {}).filter(([, entry]) => entry),
+      ...Object.entries(y || {}).filter(([, entry]) => entry)
+    ]);
     return {
       providers: pick(a.providers, b.providers),
       voice: pick(a.voice, b.voice)
@@ -544,5 +580,9 @@
   g.LF_SPLIT_SECRETS = lfSplitSecrets;
   g.LF_APPLY_SECRETS = lfApplySecrets;
   g.LF_MERGE_SECRETS = lfMergeSecrets;
+  g.LF_SECRET_SCOPE = secretScope;
+  g.LF_VOICE_SECRET_SCOPE = voiceSecretScope;
+  g.LF_NORMALIZE_HOST = normalizeHost;
+  g.LF_IS_BLOCKED_SITE = isBlockedSite;
   g.LF_VALIDATE_ENDPOINT = lfValidateEndpoint;
 })(globalThis);

@@ -7,6 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { webcrypto } = require('node:crypto');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -82,10 +83,19 @@ function bootBackground(seed) {
   let onMessage = null;
 
   const noop = () => {};
-  const event = () => ({ addListener: noop, removeListener: noop, hasListener: () => false });
+  const event = () => {
+    const listeners = new Set();
+    return {
+      addListener: (listener) => listeners.add(listener),
+      removeListener: (listener) => listeners.delete(listener),
+      hasListener: (listener) => listeners.has(listener),
+      emit: (...args) => listeners.forEach((listener) => listener(...args))
+    };
+  };
 
   // local.set 可被切成失败，用于验证「迁移失败时不能抹掉 sync」
   const localArea = makeArea(local);
+  localArea.setAccessLevel = async ({ accessLevel }) => { flags.localAccess = accessLevel; };
   const rawLocalSet = localArea.set;
   localArea.set = async (obj) => {
     flags.localSetCalls++;
@@ -102,7 +112,7 @@ function bootBackground(seed) {
   const sandbox = {
     console,
     setTimeout, clearTimeout, setInterval, clearInterval,
-    URL, AbortController, TextEncoder, TextDecoder,
+    URL, AbortController, TextEncoder, TextDecoder, crypto: webcrypto,
     fetch: async (url, opts) => {
       calls.push({ url, opts: opts || {} });
       fetchStats.inflight++;
@@ -119,7 +129,7 @@ function bootBackground(seed) {
         sync: makeArea(sync),
         local: localArea,
         session: makeArea(session),
-        onChanged: { addListener: noop }
+        onChanged: event()
       },
       runtime: {
         id: 'test',
@@ -129,14 +139,15 @@ function bootBackground(seed) {
         onStartup: event(),
         onConnect: event(),
         sendMessage: noop,
-        getURL: (p) => p,
+        getURL: (p) => 'chrome-extension://test/' + p,
         getManifest: () => ({ version: 'test' }),
         getContexts: async () => []
       },
       action: { onClicked: event(), setTitle: noop },
       commands: { onCommand: event() },
       contextMenus: { removeAll: noop, create: noop, onClicked: event() },
-      tabs: { query: async () => [], sendMessage: noop, onRemoved: event(), onUpdated: event() },
+      tabs: { query: async () => [], get: async (id) => ({ id, url: 'https://example.test/' + id }),
+        sendMessage: noop, onRemoved: event(), onUpdated: event() },
       offscreen: { createDocument: async () => {}, closeDocument: async () => {} },
       scripting: { executeScript: async () => {} }
     },
@@ -153,14 +164,16 @@ function bootBackground(seed) {
   const bg = path.join(ROOT, 'background', 'background.js');
   vm.runInContext(fs.readFileSync(bg, 'utf8'), sandbox, { filename: bg });
 
-  return { sandbox, sync, local, session, calls, flags, fetchStats, send: (msg) => askBackground(onMessage, msg) };
+  return { sandbox, sync, local, session, calls, flags, fetchStats,
+    send: (msg, sender) => askBackground(onMessage, msg, sender) };
 }
 
 /** 触发 onMessage 监听器并等待 sendResponse */
-function askBackground(listener, msg) {
+function askBackground(listener, msg, sender = {}) {
+  const page = { url: 'https://reader.example.test/', tab: { id: 1, url: 'https://reader.example.test/' }, frameId: 0 };
+  const origin = sender.url?.startsWith('chrome-extension://') ? sender : { ...page, ...sender };
   return new Promise((resolve) => {
-    let done = false;
-    listener(msg, {}, (resp) => { done = true; resolve(resp); });
-    setTimeout(() => { if (!done) resolve(null); }, 1500);
+    const timeout = setTimeout(() => resolve(null), 1500);
+    listener(msg, { id: 'test', ...origin }, (resp) => { clearTimeout(timeout); resolve(resp); });
   });
 }

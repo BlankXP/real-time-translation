@@ -68,7 +68,7 @@ test('双车道：总并发不被窗口并发放大（2×2 仍是 4）', async (
   // 内容脚本窗口并发时，两批会同时到达后台：后台按车道数把池子减半
   const [r1, r2] = await Promise.all([
     ctx.send({ type: 'lf:translate', texts, lanes: 2 }),
-    ctx.send({ type: 'lf:translate', texts, lanes: 2 })
+    ctx.send({ type: 'lf:translate', texts: texts.map((text) => text + ' second'), lanes: 2, lane: 1 })
   ]);
 
   assert.ok(r1 && r1.ok && r2 && r2.ok);
@@ -87,7 +87,7 @@ test('双车道 + 奇数并发：峰值恰好等于设置值 3', async () => {
   // 车道 0 分到 2 条、车道 1 分到 1 条 → 峰值 3，既不浪费也不越界
   const [r1, r2] = await Promise.all([
     ctx.send({ type: 'lf:translate', texts, lanes: 2, lane: 0 }),
-    ctx.send({ type: 'lf:translate', texts, lanes: 2, lane: 1 })
+    ctx.send({ type: 'lf:translate', texts: texts.map((text) => text + ' second'), lanes: 2, lane: 1 })
   ]);
 
   assert.ok(r1 && r1.ok && r2 && r2.ok);
@@ -133,4 +133,78 @@ test('部分分片失败：成功的结果照常返回，失败槽位为 null', 
   assert.ok(r.ok, '还有成功的分片时整体仍算成功');
   assert.ok(r.results.some((x) => x === '译'), '成功的分片要有译文');
   assert.ok(r.results.some((x) => x === null), '失败的分片应为 null');
+});
+
+test('多个标签页和引擎测试共用全局并发上限', async () => {
+  const ctx = bootBackground({ sync: { settings: GOOGLE_SETTINGS },
+    fetch: async () => { await sleep(15); return googleOk(); } });
+  const message = (prefix, tabId) => ctx.send({ type: 'lf:translate', texts: Array.from({ length: 8 }, (_, i) => prefix + i) },
+    { tab: { id: tabId, url: 'https://reader.example.test/' } });
+  const results = await Promise.all([message('first ', 1), message('second ', 2),
+    ctx.send({ type: 'lf:testProvider', providerId: 'g' }, { url: 'chrome-extension://test/options/options.html' })]);
+  assert.ok(results.every((r) => r.ok));
+  assert.strictEqual(ctx.fetchStats.maxInflight, 4);
+});
+
+test('不同批次共享重复原文，一个订阅者取消时另一个仍能获得译文', async () => {
+  let started;
+  const pending = new Promise((resolve) => { started = resolve; });
+  const ctx = bootBackground({ sync: { settings: GOOGLE_SETTINGS }, fetch: (url, { signal }) => {
+    if (new URL(url).searchParams.get('q') !== 'Shared text') return Promise.resolve(googleOk());
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      started(() => resolve(googleOk()));
+    });
+  } });
+  const first = ctx.send({ type: 'lf:translate', texts: ['Shared text'] }, { url: 'https://first.example.test/' });
+  const release = await pending;
+  const second = ctx.send({ type: 'lf:translate', texts: ['Shared text', 'Second text'] }, { url: 'https://second.example.test/' });
+  await new Promise(setImmediate);
+  ctx.sandbox.chrome.storage.onChanged.emit({ settings: { newValue: { ...GOOGLE_SETTINGS, blacklist: ['first.example.test'] } } }, 'sync');
+  assert.strictEqual((await first).ok, false);
+  release();
+  assert.deepStrictEqual(Array.from((await second).results), ['译', '译']);
+  assert.strictEqual(ctx.calls.filter(({ url }) => new URL(url).searchParams.get('q') === 'Shared text').length, 1);
+});
+
+test('减小全局并发时，等在途请求降到新上限之后再派发', async () => {
+  const grants = [];
+  const ctx = bootBackground({ sync: { settings: GOOGLE_SETTINGS },
+    fetch: () => new Promise((resolve) => grants.push(() => resolve(googleOk()))) });
+  const send = ctx.send({ type: 'lf:translate', texts: ['a','b','c','d','e','f'] });
+  await new Promise(setImmediate);
+  assert.strictEqual(grants.length, 4);
+  ctx.sandbox.chrome.storage.onChanged.emit({ settings: { newValue: { advanced: { concurrency: 1 } } } }, 'sync');
+  grants.slice(0, 3).forEach((release) => release());
+  await new Promise(setImmediate);
+  assert.strictEqual(grants.length, 4);
+  grants[3]();
+  await new Promise(setImmediate);
+  assert.strictEqual(grants.length, 5);
+  grants[4]();
+  await new Promise(setImmediate);
+  assert.strictEqual(grants.length, 6);
+  grants[5]();
+  assert.strictEqual((await send).ok, true);
+});
+
+test('字幕翻译队列丢弃最旧积压和过期任务，保留其余任务顺序', async () => {
+  const { sandbox } = bootBackground();
+  const delivered = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const add = (value, at = Date.now()) => sandbox.queueAsr(1, 'live', at, async () => {
+    if (value === 1) await gate;
+    delivered.push(value);
+    return true;
+  });
+  const first = add(1);
+  const evicted = add(2);
+  const third = add(3);
+  const fourth = add(4);
+  assert.strictEqual(await evicted, false);
+  release();
+  assert.deepStrictEqual(await Promise.all([first, third, fourth]), [true, true, true]);
+  assert.strictEqual(await add(5, Date.now() - 30000), false);
+  assert.deepStrictEqual(delivered, [1, 3, 4]);
 });

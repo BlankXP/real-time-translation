@@ -50,13 +50,15 @@
 
   /* ============================== 分片 ============================== */
 
-  /** 按 batch / maxChars 把多条文本分组（不拆分单条） */
-  function chunkTexts(texts, batch, maxChars) {
+  /** 按条数和引擎的大小计量方式分组（不拆分单条） */
+  const countCodePoints = (text) => Array.from(text).length;
+
+  function chunkTexts(texts, batch, maxSize, measure = countCodePoints) {
     const chunks = [];
     let cur = [], curLen = 0;
     for (const t of texts) {
-      const len = t.length;
-      if (cur.length && (cur.length >= batch || (maxChars && curLen + len > maxChars))) {
+      const len = measure(t);
+      if (cur.length && (cur.length >= batch || (maxSize && curLen + len > maxSize))) {
         chunks.push(cur); cur = []; curLen = 0;
       }
       cur.push(t); curLen += len;
@@ -66,36 +68,30 @@
   }
 
   /**
-   * 按句末标点把超长文本切成不超过 maxChars 的片段。
-   * 为什么需要：chunkTexts 只在「不同文本之间」分组，单条超长文本会原样发出，
-   * 直接撞上引擎上限（如 MyMemory 450 字符 → 必然报 QUERY LENGTH LIMIT EXCEEDED）。
+   * 按 Unicode 码点推进，优先在句末标点或空白切分。每片均满足引擎的大小上限。
    */
-  function splitLongText(text, maxChars) {
+  function splitLongText(text, maxSize, measure = countCodePoints) {
     const s = String(text || '');
-    const n = Math.round(Number(maxChars) || 0);
-    if (!(n > 0)) return [s];       // 未配置上限：不切
-    const max = Math.max(50, n);
-    if (s.length <= max) return [s];
+    const max = Math.floor(Number(maxSize) || 0);
+    if (max <= 0 || measure(s) <= max) return [s];
     const punct = '。！？；…\n.!?;';
     const out = [];
-    let rest = s;
-    let guard = 64; // 极端输入（每句都超长）时的死循环保护
-    while (rest.length > max && guard-- > 0) {
-      const head = rest.slice(0, max + 1);
-      const floor = Math.floor(max * 0.4);
-      let cut = -1;
-      for (let i = head.length - 1; i >= floor; i--) {
-        if (punct.indexOf(head[i]) !== -1) { cut = i + 1; break; }
+    for (let start = 0; start < s.length;) {
+      let cut = start, sentence = 0, word = 0, size = 0;
+      for (const ch of s.slice(start)) {
+        size += measure(ch);
+        if (size > max) break;
+        cut += ch.length;
+        if (size < max * 0.4) continue;
+        if (punct.includes(ch)) sentence = cut;
+        else if (/\s/.test(ch)) word = cut;
       }
-      if (cut <= 0) {
-        const sp = head.lastIndexOf(' ', max);
-        cut = sp > floor ? sp + 1 : max;
-      }
-      const piece = rest.slice(0, cut).trim();
+      if (cut === start) throw new Error('单个字符超出翻译接口分片上限');
+      if (cut < s.length) cut = sentence || word || cut;
+      const piece = s.slice(start, cut).trim();
       if (piece) out.push(piece);
-      rest = rest.slice(cut);
+      start = cut;
     }
-    if (rest.trim()) out.push(rest.trim());
     return out.length ? out : [s];
   }
 

@@ -24,7 +24,8 @@
     ver: $('ver')
   };
 
-  const state = { settings: null, tab: null, pageOn: false, pageAvailable: true, live: false, liveErr: '' };
+  const state = { settings: null, tab: null, pageOn: false, pageAvailable: true, live: false, liveErr: '', liveStarting: false };
+  let liveAction = 0;
 
   /* ---------- 与后台通信 ---------- */
 
@@ -40,9 +41,9 @@
 
   function syncLiveUI() {
     els.liveCard.classList.toggle('on', !!state.live);
-    els.btnLive.textContent = state.live ? '停止' : '开始';
+    els.btnLive.textContent = state.liveStarting ? '取消启动' : state.live ? '停止' : '开始';
     els.liveSub.textContent = state.liveErr
-      || (state.live ? '正在转写本页声音…' : '捕获本页声音 → 实时转写翻译');
+      || (state.liveStarting ? '正在启动音频捕获…' : state.live ? '正在转写本页声音…' : '捕获本页声音 → 实时转写翻译');
   }
 
   /* ---------- 初始化 ---------- */
@@ -77,6 +78,7 @@
           state.pageAvailable = true;
         } else {
           state.pageAvailable = false;
+          if (status && status.error) els.pageHint.textContent = status.error;
         }
       } else {
         state.pageAvailable = false;
@@ -163,10 +165,20 @@
   /* ---------- 事件 ---------- */
 
   async function patch(diff) {
-    // 读-改-写：只合并本次改动，不把整份快照盖回去（否则会覆盖别的页面刚做的修改）
-    const o = await chrome.storage.sync.get('settings');
-    state.settings = LF_MERGE(LF_MERGE(LF_DEFAULTS, (o && o.settings) || {}), diff);
-    await chrome.storage.sync.set({ settings: state.settings });
+    if (window.__LF_PREVIEW__) {
+      state.settings = LF_MERGE(state.settings, diff);
+      await chrome.storage.sync.set({ settings: state.settings });
+    } else {
+      const result = await send({ type: 'lf:patchSettings', patch: diff });
+      if (result && result.ok) state.settings = LF_MERGE(LF_DEFAULTS, result.settings);
+      else {
+        syncUI();
+        els.engineHint.textContent = (result && result.error) || '无法保存设置';
+        return;
+      }
+    }
+    buildEngineSelect();
+    syncUI();
   }
 
   function sendToTab(msg) {
@@ -197,23 +209,30 @@
       if (r && r.ok) {
         state.pageOn = !!r.on;
       } else {
-        state.pageOn = target; // 乐观更新
+        els.pageHint.textContent = (r && r.error) || '当前页面暂不支持翻译';
+        els.pageHint.classList.remove('hidden');
       }
       syncUI();
     });
 
     els.btnLive.addEventListener('click', async () => {
       if (window.__LF_PREVIEW__) { state.live = !state.live; syncLiveUI(); return; }
-      els.btnLive.disabled = true;
+      const action = ++liveAction;
+      const stop = state.live || state.liveStarting;
+      els.btnLive.disabled = stop;
+      state.liveStarting = !stop;
+      state.liveErr = '';
+      syncLiveUI();
       // 弹窗由「点击工具栏图标」唤起，满足 tabCapture 对用户手势的要求
-      const r = await send({ type: 'lf:toggleLive', tabId: state.tab ? state.tab.id : undefined });
+      const r = await send({ type: stop ? 'lf:stopLive' : 'lf:startLive', tabId: state.tab ? state.tab.id : undefined });
+      if (action !== liveAction) return;
       els.btnLive.disabled = false;
+      state.liveStarting = false;
       if (r && r.ok) {
-        state.live = !!r.live;
-        state.liveErr = '';
+        state.live = !stop;
       } else {
-        state.live = false;
-        state.liveErr = (r && r.error) || '启动失败，请检查 设置 → 视频直播 中的语音转写引擎';
+        state.liveErr = (r && r.error) || (stop ? '无法确认直播已停止，请重试' : '启动失败，请检查语音转写引擎');
+        await refreshLiveState();
       }
       syncLiveUI();
     });

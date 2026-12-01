@@ -34,6 +34,13 @@ test('长文本切分：无标点时硬切', () => {
   assert.strictEqual(parts.join(''), raw);
 });
 
+test('标点落在分片上限外仍不越界，长文本也不会留下未切分的尾部', () => {
+  const text = ('a'.repeat(450) + '.').repeat(90);
+  const pieces = splitLongText(text, 450);
+  assert.ok(pieces.length > 64 && pieces.every((piece) => piece.length <= 450));
+  assert.strictEqual(pieces.join(''), text);
+});
+
 test('长文本切分：短文本与无上限时原样返回', () => {
   assert.deepStrictEqual(splitLongText('hi', 450), ['hi']);
   const long = 'a'.repeat(2000);
