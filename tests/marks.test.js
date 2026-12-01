@@ -49,6 +49,12 @@ function createEl(tag) {
       node.parentNode = null;
       return node;
     },
+    insertBefore(node, before) {
+      if (node.parentNode) node.parentNode.removeChild(node);
+      node.parentNode = el;
+      el.childNodes.splice(el.childNodes.indexOf(before), 0, node);
+    },
+    remove() { if (el.parentNode) el.parentNode.removeChild(el); },
     get firstChild() { return el.childNodes[0] || null; },
     get nextElementSibling() {
       if (!el.parentNode) return null;
@@ -122,6 +128,34 @@ test('双语模式：翻译失败插占位并标红', () => {
   const el = parent.childNodes[1];
   assert.match(el.textContent, /翻译失败/);
   assert.ok(el.classList.contains('lf-error'));
+});
+
+test('标记原文快照和成功状态，失败占位可被新译文替换', () => {
+  const { block, parent } = makeBlock();
+  applyTranslation(block, '原译文', SETTINGS, 'old');
+  assert.equal(LF_MARKS.isCurrent(block, 'old'), true);
+  assert.equal(LF_MARKS.isCurrent(block, 'new'), false);
+  applyTranslation(block, null, SETTINGS, 'new');
+  assert.equal(block.dataset.lfDone, undefined);
+  assert.equal(LF_MARKS.isCurrent(block, 'new'), false);
+  assert.match(parent.childNodes[1].textContent, /翻译失败/);
+  applyTranslation(block, '新译文', SETTINGS, 'new');
+  assert.equal(parent.childNodes.length, 2);
+  assert.equal(parent.childNodes[1].textContent, '新译文');
+});
+
+test('替换模式始终保留页面更新过的原始节点', () => {
+  const { block } = makeBlock();
+  const settings = { displayMode: 'replace' };
+  const original = block.firstChild;
+  applyTranslation(block, '旧译文', settings, 'old');
+  LF_MARKS.originalOf(block).appendChild(createEl('em'));
+  applyTranslation(block, '新译文', settings, 'new');
+  assert.equal(LF_MARKS.originalOf(block).childNodes[0], original);
+  assert.equal(LF_MARKS.originalOf(block).childNodes[1].tagName, 'EM');
+  LF_MARKS.removeTranslation(block);
+  assert.equal(block.firstChild, original);
+  assert.equal(block.childNodes.length, 2);
 });
 
 test('替换模式：原文收进 lf-original，译文放 lf-text，可重复调用不叠加', () => {

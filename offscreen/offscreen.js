@@ -7,41 +7,38 @@
  */
 'use strict';
 
-/* tabId -> { stream, audioEl, controller, playCtx, gen, stopped, controllers } */
+/* Includes sessions that are still acquiring a stream or setting up playback. */
 const sessions = new Map();
-/** 正在 getUserMedia、尚未建立会话的标签页；此期间收到停止请求需要作废本次启动 */
-const startingTabs = new Set();
 
 /* ============================== 链路日志 ============================== */
 
-/** 统一格式化日志数据：字符串直出，对象 JSON 化，超长截断 */
-function fmtLog(v) {
-  let s;
-  if (typeof v === 'string') s = v;
-  else { try { s = JSON.stringify(v); } catch (e) { s = String(v); } }
-  return s.length > 300 ? s.slice(0, 300) + '…(共' + s.length + '字符)' : s;
-}
-
-/**
- * 直播链路日志：打到 offscreen 自身 console，
- * 并经 background 转发到直播页 console —— 用户在直播页 F12 即可看到全链路日志。
- */
-function log(tabId, step, data) {
-  const line = '[LF-OFF] ' + step + (data === undefined ? '' : ' ' + fmtLog(data));
-  console.log(line);
-  try {
-    chrome.runtime.sendMessage({ type: 'lf:off:log', tabId, line }, () => { void chrome.runtime.lastError; });
-  } catch (e) { /* noop */ }
+function log(tabId, step) {
+  console.log('[LF-OFF] 直播标签页 ' + tabId + ' · ' + step);
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, resp) => {
   if (!msg || !msg.type) return false;
+  if (sender.id !== chrome.runtime.id || sender.tab ||
+    (sender.url && ![chrome.runtime.getURL(''), chrome.runtime.getURL('background/background.js')].includes(sender.url))) {
+    return false;
+  }
+  if (!['lf:off:start', 'lf:off:stop'].includes(msg.type)) return false;
+  if (!Number.isSafeInteger(msg.tabId) || msg.tabId < 0
+    || (msg.gen !== undefined && (typeof msg.gen !== 'string' || !msg.gen || msg.gen.length > 80))) {
+    resp({ ok: false, error: '捕获消息格式无效' });
+    return false;
+  }
   if (msg.type === 'lf:off:start') {
+    if (typeof msg.streamId !== 'string' || !msg.streamId || typeof msg.voice?.baseUrl !== 'string'
+      || !['openai', 'dashscope'].includes(msg.voice.protocol)) {
+      resp({ ok: false, error: '捕获启动配置无效' });
+      return false;
+    }
     startCapture(msg).then((r) => { try { resp(r); } catch (e) { /* noop */ } });
     return true; // 异步响应
   }
   if (msg.type === 'lf:off:stop') {
-    stopCapture(msg.tabId);
+    stopCapture(msg.tabId, msg.gen);
     try { resp({ ok: true }); } catch (e) { /* noop */ }
     return false;
   }
@@ -57,9 +54,19 @@ function pickMime() {
 }
 
 async function startCapture(msg) {
-  const { tabId, streamId, voice } = msg;
-  stopCapture(tabId); // 幂等：重复启动安全（同时作废上一次未完成的启动）
-  startingTabs.add(tabId);
+  const { tabId, streamId, voice, gen } = msg;
+  if (!gen || !voice || voice.protocol === 'paraformer-async') return { ok: false, error: '语音转写协议不支持捕获' };
+  if (sessions.has(tabId)) return { ok: false, error: '此标签页已有音频捕获' };
+  const session = { gen, stopped: false, controllers: new Set() };
+  sessions.set(tabId, session);
+  const cancelled = { ok: false, error: '启动已取消' };
+  const ended = (error) => {
+    if (!stopCapture(tabId, gen)) return;
+    try {
+      chrome.runtime.sendMessage({ type: 'lf:off:stopped', tabId, gen, error },
+        () => { void chrome.runtime.lastError; });
+    } catch (e) { /* noop */ }
+  };
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -67,12 +74,14 @@ async function startCapture(msg) {
       },
       video: false
     });
-    if (!startingTabs.delete(tabId)) {
-      // 启动过程中（getUserMedia 等待期间）用户已点停止：直接释放，别留下幽灵会话
-      try { stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* noop */ }
-      log(tabId, '启动过程中收到停止请求，已取消本次捕获');
-      return { ok: false, error: '启动已取消' };
+    if (session.stopped) {
+      releaseTracks(stream);
+      return cancelled;
     }
+    session.stream = stream;
+    const tracks = stream.getAudioTracks();
+    if (!tracks.some((track) => track.readyState === 'live')) throw new Error('捕获流没有可用的音轨');
+    tracks.forEach((track) => track.addEventListener('ended', () => ended(), { once: true }));
 
     // tab 捕获会接管页面声音，必须回放还给用户。
     // 「同步延迟」开启时（playbackDelayMs>0），回放经 Web Audio DelayNode 延迟：
@@ -80,13 +89,16 @@ async function startCapture(msg) {
     // syncVideo 开启时，内容脚本另有视频延迟覆盖层，三者整体对齐。
     // 注意：ASR 采集不受影响（另接原始流实时采样）。
     const delaySec = Math.max(0, Math.min(30, ((voice && voice.playbackDelayMs) || 0) / 1000));
-    let audioEl = null;
-    let playCtx = null;
     if (delaySec > 0) {
       try {
-        playCtx = new AudioContext();
+        const playCtx = session.playCtx = new AudioContext();
         playCtx.resume().catch(() => { /* noop */ });
-        await new Promise((r) => setTimeout(r, 800)); // 稍等自动播放策略落定再检查状态
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 800);
+          session.cancelPlaybackWait = () => { clearTimeout(timer); resolve(); };
+        });
+        session.cancelPlaybackWait = null;
+        if (session.stopped) return cancelled;
         if (playCtx.state === 'running') {
           const src = playCtx.createMediaStreamSource(stream);
           const delayNode = playCtx.createDelay(32); // 最大延迟 32s（滑杆上限 30s）
@@ -96,18 +108,17 @@ async function startCapture(msg) {
           log(tabId, (voice && voice.syncVideo ? '画面+声音+字幕整体延迟 ' : '声音延迟播放 ') + delaySec
             + 's 已生效（识别仍实时采集' + (voice && voice.syncVideo ? '，视频经覆盖层延迟重放' : '，字幕将随延迟后的语音同时出现') + '）');
         } else {
-          try { playCtx.close(); } catch (e) { /* noop */ }
-          playCtx = null;
+          closePlayback(session);
         }
       } catch (e) {
-        log(tabId, '音频延迟初始化失败：' + ((e && e.message) || String(e)));
-        try { if (playCtx) playCtx.close(); } catch (e2) { /* noop */ }
-        playCtx = null;
+        log(tabId, '音频延迟初始化失败');
+        closePlayback(session);
       }
     }
-    if (!playCtx) {
+    if (session.stopped) return cancelled;
+    if (!session.playCtx) {
       // 无延迟（或延迟不可用）：原 <audio> 直通回放
-      audioEl = document.createElement('audio');
+      const audioEl = session.audioEl = document.createElement('audio');
       audioEl.srcObject = stream;
       audioEl.autoplay = true;
       document.body.appendChild(audioEl);
@@ -117,42 +128,14 @@ async function startCapture(msg) {
       }
     }
 
-    // 流意外结束（标签页跳转/关闭）时自动清理并通知
-    stream.getAudioTracks().forEach((t) => {
-      t.addEventListener('ended', () => {
-        stopCapture(tabId);
-        try { chrome.runtime.sendMessage({ type: 'lf:off:stopped', tabId }); } catch (e) { /* noop */ }
-      });
-    });
-
-    const tracks = stream.getAudioTracks();
     notice(tabId, 'info', '已捕获本页音频（' + tracks.length + ' 条音轨）');
-
-    let controller;
-    if (voice.protocol === 'paraformer-async') {
-      // 防御：该协议只接受公网音频 URL，background 启动前已拦截；此处兜底避免误走分片链路
-      throw new Error('模型 ' + voice.model + ' 为百炼录音文件转写（异步）接口，只接受公网可访问的音频 URL，'
-        + '无法用于浏览器端实时转写，请在设置中改用 fun-asr-flash-2026-06-15');
-    }
-    // HTTP 分片协议：录音 + 转码为 WAV(16kHz 单声道)，再送转写
     log(tabId, '音频捕获成功（音轨 ' + tracks.length + ' 条），开始滚动录音');
-    const session = {
-      stream,
-      audioEl,
-      playCtx,
-      controller: null,
-      gen: msg.gen || '',
-      stopped: false,
-      controllers: new Set() // 在途转写请求的控制器：停止时统一 abort
-    };
-    controller = createWavRecorder(stream, tabId, voice, session);
-    session.controller = controller;
-    sessions.set(tabId, session);
+    session.controller = createWavRecorder(stream, tabId, voice, session, ended);
     return { ok: true };
   } catch (e) {
-    startingTabs.delete(tabId);
-    log(tabId, '音频捕获失败：' + ((e && e.message) || String(e)));
-    return { ok: false, error: (e && e.message) ? e.message : String(e) };
+    stopCapture(tabId, gen);
+    log(tabId, '音频捕获失败');
+    return { ok: false, error: '无法读取当前标签页的音轨，请确认正在播放声音后重试' };
   }
 }
 
@@ -203,11 +186,11 @@ function createOrderedPipe(onDeliver) {
  * 不用 recorder.start(timeslice)：timeslice 分片除首片外缺少容器头，无法独立解码；
  * 每片独立 stop 出来的 blob 才是完整可解码的 webm。
  */
-function createWavRecorder(stream, tabId, voice, session) {
-  const S = session || { stopped: false, controllers: new Set(), gen: '' };
+function createWavRecorder(stream, tabId, voice, S, onFatal) {
   const mime = pickMime();
   let rec = null;
   let firstDone = false;
+  let recorderTimer;
 
   /**
    * 有序流水线。
@@ -226,7 +209,7 @@ function createWavRecorder(stream, tabId, voice, session) {
     if (!text || S.stopped) return;
     log(tabId, '转写文本已发送给后台翻译');
     try {
-      chrome.runtime.sendMessage({ type: 'lf:asrResult', tabId, text, speechAt: at, gen: S.gen || '' },
+      chrome.runtime.sendMessage({ type: 'lf:asrResult', tabId, text: text.slice(0, 12000), speechAt: at, gen: S.gen },
         () => { void chrome.runtime.lastError; });
     } catch (e) { /* noop */ }
   }
@@ -274,7 +257,7 @@ function createWavRecorder(stream, tabId, voice, session) {
       processChunk(item)
         .then((text) => settle(item.seq, text, item.beganAt))
         .catch((e) => {
-          log(tabId, '片#' + item.seq + ' 处理异常：' + ((e && e.message) || String(e)));
+          log(tabId, '片#' + item.seq + ' 音频处理失败');
           settle(item.seq, '', item.beganAt);
         })
         .finally(() => { inflight.n--; pump(); });
@@ -301,14 +284,14 @@ function createWavRecorder(stream, tabId, voice, session) {
    * 页面显示「正在监听本页声音」，后台 live 状态也成了 true，却一片都录不到。
    * 上报 + 退避重试；仍失败则明确告知已停用（用户至少知道该刷新页面）。
    */
-  function failBegin(why) {
-    log(tabId, '录音器启动失败：' + why);
+  function failBegin() {
+    log(tabId, '录音器启动失败');
     if (recRetries < 3) {
       recRetries++;
-      notice(tabId, 'error', '录音器初始化失败（' + why + '），' + recRetries + '/3 次，3 秒后重试');
-      setTimeout(() => { if (!S.stopped) begin(); }, 3000);
+      notice(tabId, 'error', '录音器初始化失败，' + recRetries + '/3 次，3 秒后重试');
+      recorderTimer = setTimeout(begin, 3000);
     } else {
-      notice(tabId, 'error', '录音器无法启动（' + why + '），直播转写已停用；请刷新页面后重新开启');
+      onFatal('录音器无法启动，直播转写已停止');
     }
   }
 
@@ -320,27 +303,28 @@ function createWavRecorder(stream, tabId, voice, session) {
         ? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 64000 })
         : new MediaRecorder(stream);
     } catch (e) {
-      failBegin((e && e.message) || String(e));
+      failBegin();
       return;
     }
 
     const parts = [];
     rec.ondataavailable = (e) => { if (e.data && e.data.size) parts.push(e.data); };
+    rec.onerror = () => { if (!S.stopped) onFatal('录音失败'); };
     rec.onstop = () => {
       if (parts.length) enqueue(new Blob(parts, { type: mime || 'audio/webm' }), beganAt);
-      if (!S.stopped) setTimeout(begin, 120); // 片间极小间隙
+      if (!S.stopped) recorderTimer = setTimeout(begin, 120); // 片间极小间隙
     };
     try {
       rec.start();
     } catch (e) {
       // start() 抛错同样要暴露：否则 onstop 永不触发，录音循环就此停摆
-      failBegin((e && e.message) || String(e));
+      failBegin();
       return;
     }
     // 只有真正录起来才清零重试计数：放在构造成功之后会让「构造成功但 start 一直失败」
     // 变成无限重试（每轮都清零）
     recRetries = 0;
-    setTimeout(() => {
+    recorderTimer = setTimeout(() => {
       try { if (rec.state === 'recording') rec.stop(); } catch (e) { /* noop */ }
     }, 5000);
   }
@@ -350,6 +334,7 @@ function createWavRecorder(stream, tabId, voice, session) {
   return {
     stop() {
       S.stopped = true;
+      clearTimeout(recorderTimer);
       queue.length = 0;
       pipe.reset();
       try { if (rec && rec.state !== 'inactive') rec.stop(); } catch (e) { /* noop */ }
@@ -563,8 +548,10 @@ function normalizeLang(lang) {
  */
 /** 转写状态回传：让页面能把「为什么没字幕」显示出来，而不是静默失败 */
 function notice(tabId, level, text) {
+  const session = sessions.get(tabId);
+  if (!session || session.stopped) return;
   try {
-    chrome.runtime.sendMessage({ type: 'lf:off:notice', tabId, level, text },
+    chrome.runtime.sendMessage({ type: 'lf:off:notice', tabId, gen: session.gen, level, text },
       () => { void chrome.runtime.lastError; });
   } catch (e) { /* noop */ }
 }
@@ -609,36 +596,29 @@ async function transcribe(blob, tabId, voice, session) {
   // 控制器纳入会话集合：stopCapture 时统一 abort，避免停止后还有请求在跑
   if (session && session.controllers) session.controllers.add(ctrl);
   let text = '';
-  const endpoint = (v.protocol === 'dashscope')
-    ? base + '/services/aigc/multimodal-generation/generation'
-    : base + '/audio/transcriptions';
-  log(tabId, '转写请求 → ' + endpoint + '（model=' + (v.model || '(默认)')
-    + '，音频 ' + blob.size + 'B，apiKey=' + (v.apiKey ? '已配置（' + String(v.apiKey).length + ' 字符）' : '无') + '）');
+  const startedAt = Date.now();
+  log(tabId, '开始转写，音频 ' + blob.size + 'B');
   try {
     text = (v.protocol === 'dashscope')
-      ? await transcribeDashScope(blob, tabId, v, base, ctrl.signal)
+      ? await transcribeDashScope(blob, v, base, ctrl.signal)
       : await transcribeOpenAI(blob, v, base, ctrl.signal);
+    if (session?.stopped) return '';
     if (failState[tabId]) failState[tabId].fails = 0; // 成功即清零
-    log(tabId, '转写成功，返回：' + JSON.stringify(text));
+    log(tabId, '转写完成，耗时 ' + (Date.now() - startedAt) + 'ms');
   } catch (e) {
-    // 可跳过的失败（无有效语音 / 网关空错误体拒发）：直接跳过，不算转写失败，不占用失败计数
+    if (session?.stopped) return '';
+    // 只有服务端明确判定无语音时跳过。
     if (e && e.skip) {
-      log(tabId, '转写跳过：' + ((e && e.message) || ''));
+      log(tabId, '转写跳过：无有效语音');
       return '';
     }
-    if (e && (e.name === 'AbortError' || /aborted|abort/i.test(String(e.message || '')))) {
-      // 只有「会话已停止」才静默；否则这里的 abort 只能来自 30 秒超时，
-      // 必须上报，不然用户只看到字幕不再更新，完全不知道服务已经超时。
-      if (session && session.stopped) {
-        log(tabId, '转写已中止（直播已停止）');
-        return '';
-      }
+    if (ctrl.signal.aborted) {
       log(tabId, '转写超时（30 秒无响应），已中止本次请求');
       reportFailure(tabId, new Error('转写请求超时（30 秒无响应），请检查网络或转写服务状态'));
       return '';
     }
-    log(tabId, '转写失败：' + ((e && e.message) || String(e)));
-    reportFailure(tabId, e);
+    log(tabId, '转写失败');
+    reportFailure(tabId, e instanceof TranscriptionError ? e : new Error('无法读取转写响应，请检查网络和服务设置'));
     return ''; // 单片失败不影响后续分片（但这一片仍要占位，保证后续片不被卡住）
   } finally {
     clearTimeout(timer);
@@ -654,14 +634,14 @@ async function transcribe(blob, tabId, voice, session) {
   return text || '';
 }
 
-/** HTTP 非 2xx：把服务端返回的报错摘要带上，便于定位（模型名/字段/鉴权等） */
-async function httpError(res) {
-  let detail = '';
-  try {
-    const t = await res.text();
-    detail = String(t || '').replace(/\s+/g, ' ').slice(0, 200);
-  } catch (e) { /* noop */ }
-  return new Error('HTTP ' + res.status + (detail ? ' · ' + detail : ''));
+class TranscriptionError extends Error { }
+
+function httpError(status) {
+  let hint = '请稍后重试或检查转写服务状态';
+  if (status === 400 || status === 404) hint = '请检查接口地址和转写模型配置';
+  if (status === 401 || status === 403) hint = '请检查 API Key 和接口权限';
+  if (status === 429) hint = '服务限流，请稍后重试';
+  return new TranscriptionError('转写请求失败（HTTP ' + status + '），' + hint);
 }
 
 /** OpenAI 兼容：multipart/form-data */
@@ -674,13 +654,15 @@ async function transcribeOpenAI(blob, v, base, signal) {
 
   const res = await fetch(base + '/audio/transcriptions', {
     method: 'POST',
+    redirect: 'error',
     headers: v.apiKey ? { Authorization: 'Bearer ' + v.apiKey } : {},
     body: fd,
     signal
   });
-  if (!res.ok) throw await httpError(res);
+  if (!res.ok) throw httpError(res.status);
   const data = await res.json();
-  return String((data && data.text) || '').trim();
+  if (typeof data?.text !== 'string') throw new TranscriptionError('转写返回格式异常，请检查模型与协议设置');
+  return data.text.trim();
 }
 
 /**
@@ -690,13 +672,8 @@ async function transcribeOpenAI(blob, v, base, signal) {
  *       语言参数用 language_hints 数组；响应为 output.text / output.sentence.text
  *   - 旧（qwen3-asr 系）：语言参数用 asr_options.language；响应为 output.choices[0].message.content
  * Data URI 必须带 MIME 类型（data:audio/wav;base64,），缺失时服务端可能无法识别音频 → 返回空文本。
- * 错误分类（实测，两类均直接跳过、不上报错误）：
- *   - HTTP 400 + {"code":"CLIENT_ERROR","message":"ASR_RESPONSE_HAVE_NO_WORDS"}：
- *       该片段无有效语音（纯音乐/环境噪声等）；
- *   - HTTP 400 + 空错误体 {}：请求被网关直接拒绝（典型为「自定义接口地址」指向
- *     业务空间专属端点，仅服务空间内部署的模型，不支持 ASR）。
  */
-async function transcribeDashScope(blob, tabId, v, base, signal) {
+async function transcribeDashScope(blob, v, base, signal) {
   // MIME 前缀按文档要求补全：data:audio/wav;base64,<data>
   const dataUrl = 'data:audio/wav;base64,' + (await blobToBase64(blob));
   const content = (v.audioField === 'input_audio')
@@ -724,6 +701,7 @@ async function transcribeDashScope(blob, tabId, v, base, signal) {
 
   const res = await fetch(base + '/services/aigc/multimodal-generation/generation', {
     method: 'POST',
+    redirect: 'error',
     headers,
     body: JSON.stringify(body),
     signal
@@ -731,42 +709,29 @@ async function transcribeDashScope(blob, tabId, v, base, signal) {
   if (!res.ok) throw await dashscopeError(res);
   const data = await res.json();
   const text = extractDashScopeText(data);
-  if (!text) {
-    // 空文本：输出原始响应片段，便于区分「确实静音」与「响应结构/格式问题」
-    log(tabId, '转写返回空文本，原始响应：'
-      + String(JSON.stringify(data)).replace(/\s+/g, ' ').slice(0, 300));
-  }
+  if (text == null) throw new TranscriptionError('百炼返回格式异常，请检查模型与协议设置');
   return text;
 }
 
 /**
  * DashScope 错误响应分类（替代通用 httpError）：
- * 两类已知形态打上 .skip 标记，由调用方直接跳过（不上报错误、不占用失败计数）：
- *   - 无有效语音（音乐/掌声/环境噪声片段）
- *   - HTTP 400 + 空错误体（网关直接拒绝，如业务空间专属端点未部署该转写模型）
+ * 仅在服务明确报告没有识别到词语时跳过。
  * @returns {Promise<Error>} 带 .skip 标记（跳过）或普通错误
  */
 async function dashscopeError(res) {
-  let raw = '';
-  try { raw = await res.text(); } catch (e) { /* noop */ }
   let body = null;
-  try { body = JSON.parse(raw); } catch (e) { /* 非 JSON 错误体 */ }
+  try { body = JSON.parse(await res.text()); } catch (e) { /* 非 JSON 错误体 */ }
   const code = (body && body.code) || '';
   const message = (body && body.message) || '';
 
   // 无有效语音：与静音同等对待，直接跳过
-  if (code === 'CLIENT_ERROR' && /ASR_RESPONSE_HAVE_NO_WORDS/i.test(message)) {
+  if (res.status === 400 && code === 'CLIENT_ERROR' && typeof message === 'string'
+    && /\bASR_RESPONSE_HAVE_NO_WORDS\b/i.test(message)) {
     const err = new Error('该片段无有效语音');
     err.skip = true;
     return err;
   }
-  // 400 + 空错误体：网关直接拒绝（实测业务空间专属端点对未部署的转写模型返回 400 {}），直接跳过
-  if (res.status === 400 && !code && !message) {
-    const err = new Error('HTTP 400（服务端未返回错误详情）');
-    err.skip = true;
-    return err;
-  }
-  return new Error('HTTP ' + res.status + (raw ? ' · ' + raw.replace(/\s+/g, ' ').slice(0, 200) : ''));
+  return httpError(res.status);
 }
 
 /**
@@ -776,40 +741,46 @@ async function dashscopeError(res) {
  */
 function extractDashScopeText(data) {
   const out = data && data.output;
-  if (!out) return '';
+  if (!out) return null;
   // 新一代：文本在 output.text 或 output.sentence.text
-  const t = (typeof out.text === 'string' && out.text.trim())
-    || (out.sentence && typeof out.sentence.text === 'string' && out.sentence.text.trim());
-  if (t) return t.trim();
+  if (typeof out.text === 'string') return out.text.trim();
+  if (typeof out.sentence?.text === 'string') return out.sentence.text.trim();
   // 旧：文本在 output.choices[0].message.content
   const ch = out.choices && out.choices[0];
-  if (!ch) return '';
+  if (!ch) return null;
   const msg = ch.message || {};
   const c0 = Array.isArray(msg.content) ? msg.content[0] : msg.content;
-  if (!c0) return '';
   if (typeof c0 === 'string') return c0.trim();
-  return String(c0.text || '').trim();
+  return typeof c0?.text === 'string' ? c0.text.trim() : null;
 }
 
-function stopCapture(tabId) {
-  startingTabs.delete(tabId); // 作废「启动中」的捕获（getUserMedia 返回后自行释放）
-  // 失败计数随会话一起清掉：否则同一标签页重新开启时，首次错误会被 30 秒节流吞掉，
-  // 用户看不到新一轮的第一条报错
-  delete failState[tabId];
-  const s = sessions.get(tabId);
-  if (!s) return;
-  log(tabId, '停止音频捕获，清理会话（中止在途转写 ' + (s.controllers ? s.controllers.size : 0) + ' 个）');
-  sessions.delete(tabId);
-  s.stopped = true;
-  // 先中止在途请求：否则停止后转写仍会返回，后台继续翻译并推字幕
-  if (s.controllers) {
-    s.controllers.forEach((c) => { try { c.abort(); } catch (e) { /* noop */ } });
-    s.controllers.clear();
+function releaseTracks(stream) {
+  if (stream) stream.getTracks().forEach((track) => { try { track.stop(); } catch (error) { /* noop */ } });
+}
+
+function closePlayback(session) {
+  const context = session.playCtx;
+  session.playCtx = null;
+  if (context) {
+    try { context.close().catch(() => {}); } catch (error) { /* noop */ }
   }
-  try { s.controller.stop(); } catch (e) { /* noop */ }
-  try { if (s.playCtx) s.playCtx.close(); } catch (e) { /* noop */ } // 关闭延迟回放上下文
-  try { s.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* noop */ }
+}
+
+function stopCapture(tabId, gen) {
+  const s = sessions.get(tabId);
+  if (!s || (gen && gen !== s.gen)) return false;
+  sessions.delete(tabId);
+  delete failState[tabId];
+  s.stopped = true;
+  s.cancelPlaybackWait?.();
+  log(tabId, '停止音频捕获，清理会话（中止在途转写 ' + s.controllers.size + ' 个）');
+  s.controllers.forEach((controller) => controller.abort());
+  s.controllers.clear();
+  if (s.controller) s.controller.stop();
+  closePlayback(s);
+  releaseTracks(s.stream);
   if (s.audioEl) {
     try { s.audioEl.pause(); s.audioEl.remove(); } catch (e) { /* noop */ }
   }
+  return true;
 }

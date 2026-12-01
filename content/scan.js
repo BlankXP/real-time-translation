@@ -27,14 +27,45 @@
   const BLOCK_SELECTOR = 'p,h1,h2,h3,h4,h5,h6,li,td,th,blockquote,figcaption,dd,dt,summary,details,figure,div,section,article,aside,main';
 
   /** 本扩展自己注入的节点，以及站点字幕容器 —— 都不参与翻译 */
-  const SKIP_SELECTOR = '[data-lf-skip],lf-translation,lf-original,lf-text,[data-lf-done],'
+  const SKIP_SELECTOR = '[data-lf-skip],lf-translation,lf-original,lf-text,'
     + '#lf-ui-host,#lf-video-host,.ytp-caption-window-container,.bpx-player-subtitle-wrap';
+  const EXCLUDED_ANCESTORS = [...SKIP_TAGS].map((tag) => tag.toLowerCase()).join(',')
+    + ',[hidden],[aria-hidden="true"],[translate="no"]';
+  const EXCLUDED_ELEMENTS = SKIP_SELECTOR + ',' + EXCLUDED_ANCESTORS;
 
   /** 单个块的最大字符数：超长块跳过，防止请求过大 */
   const MAX_BLOCK_CHARS = 3000;
 
-  function textOf(el) {
-    return String((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
+  function textOf(block, original) {
+    if (!isTranslatableBlock(block)) return '';
+    if (block.checkVisibility && !block.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return '';
+    const parts = [];
+    const pending = [block];
+    while (pending.length) {
+      const el = pending.pop();
+      if (el.nodeType === 3) {
+        parts.push(el.nodeValue || '');
+        continue;
+      }
+      if (el !== original) {
+        if (el !== block && (el.isContentEditable || el.matches(EXCLUDED_ELEMENTS))) continue;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
+          || style.contentVisibility === 'hidden' || style.opacity === '0') continue;
+      }
+      if (el.tagName === 'BR') parts.push(' ');
+      if (el.tagName === 'DETAILS' && !el.open) {
+        // 关闭的 details 仅显示第一个直接 summary，原文其余部分还在 DOM 中。
+        const summary = Array.from(el.children).find((child) => child.tagName === 'SUMMARY');
+        if (summary) pending.push(summary);
+        continue;
+      }
+      for (let i = el.childNodes.length - 1; i >= 0; i--) {
+        const child = el.childNodes[i];
+        if (child.nodeType === 1 || child.nodeType === 3) pending.push(child);
+      }
+    }
+    return parts.join('').replace(/\s+/g, ' ').trim();
   }
 
   function isSkipped(el) {
@@ -52,7 +83,7 @@
     if (SKIP_TAGS.has(el.tagName)) return false;
     if (isSkipped(el)) return false;
     if (el.isContentEditable) return false;
-    if (el.closest && el.closest('button,[aria-hidden="true"]')) return false;
+    if (el.closest && el.closest(EXCLUDED_ANCESTORS)) return false;
     return true;
   }
 
@@ -76,16 +107,14 @@
 
   /**
    * 块是否可用（可见 + 长度合格）。
-   * 先查 getClientRects 再查 computedStyle：被 display:none 祖先隐藏的块两者都会判否，
-   * 但前者便宜得多，能省掉大量样式解析。
+   * 先排除无布局的块，再从可见且允许翻译的后代提取原文。
    */
-  function isUsableBlock(b) {
+  function isUsableBlock(b, minLen = 1) {
     try {
       if (!b.isConnected) return false;
       if (!b.getClientRects().length) return false;
-      const st = getComputedStyle(b);
-      if (st.display === 'none' || st.visibility === 'hidden') return false;
-      return textOf(b).length <= MAX_BLOCK_CHARS;
+      const length = textOf(b).length;
+      return length >= minLen && length <= MAX_BLOCK_CHARS;
     } catch (e) { return false; } // 节点可能已脱离文档
   }
 
@@ -106,7 +135,7 @@
     const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const val = node.nodeValue;
-        if (!val || val.trim().length < minLen) return NodeFilter.FILTER_REJECT;
+        if (!val || !val.trim()) return NodeFilter.FILTER_REJECT;
         const el = node.parentElement;
         if (!el || !isTranslatableBlock(el)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
@@ -131,7 +160,7 @@
       if (!block || seen.has(block)) continue;
       seen.add(block);
       examined++;
-      if (isUsableBlock(block)) {
+      if (!block.dataset?.lfDone && isUsableBlock(block, minLen)) {
         out.push(block);
         if (limit && out.length >= limit) break;
       }

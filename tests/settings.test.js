@@ -98,23 +98,25 @@ test('旧版 voice 结构仍能迁移', () => {
 test('密钥拆分：公开设置里不留 apiKey', () => {
   const full = {
     providers: [
-      { id: 'a', type: 'openai', name: 'A', apiKey: 'sk-aaa' },
+      { id: 'a', type: 'openai', name: 'A', baseUrl: 'https://API.EXAMPLE.test:443/v1', apiKey: 'sk-aaa' },
       { id: 'b', type: 'bing-free', name: 'B' }
     ],
-    voice: { engine: 'bailian', bailian: { apiKey: 'bk' }, openai: { apiKey: 'ok' } }
+    voice: { engine: 'bailian', bailian: { apiKey: 'bk' }, openai: { baseUrl: 'https://asr.example.test', apiKey: 'ok' } }
   };
   const sp = LF_SPLIT_SECRETS(full);
   assert.ok(!JSON.stringify(sp.pub).includes('apiKey'));
   assert.strictEqual(sp.hadKeys, true);
-  assert.strictEqual(sp.secrets.providers.a, 'sk-aaa');
-  assert.strictEqual(sp.secrets.voice.bailian, 'bk');
-  assert.strictEqual(sp.secrets.voice.openai, 'ok');
+  assert.deepStrictEqual(sp.secrets.providers.a, { scope: 'openai https://api.example.test', key: 'sk-aaa' });
+  assert.deepStrictEqual(sp.secrets.voice.bailian, { scope: 'voice:bailian https://dashscope.aliyuncs.com', key: 'bk' });
+  assert.deepStrictEqual(sp.secrets.voice.openai, { scope: 'voice:openai https://asr.example.test', key: 'ok' });
   assert.strictEqual(full.providers[0].apiKey, 'sk-aaa', '不应修改入参');
 });
 
 test('密钥回填与合并', () => {
-  const pub = { providers: [{ id: 'a', type: 'openai' }], voice: { bailian: {}, openai: {} } };
-  const back = LF_APPLY_SECRETS(pub, { providers: { a: 'k' }, voice: { bailian: 'bk' } });
+  const full = { providers: [{ id: 'a', type: 'openai', baseUrl: 'https://api.example.test/v1', apiKey: 'k' }],
+    voice: { bailian: { apiKey: 'bk' }, openai: {} } };
+  const { pub, secrets } = LF_SPLIT_SECRETS(full);
+  const back = LF_APPLY_SECRETS(pub, secrets);
   assert.strictEqual(back.providers[0].apiKey, 'k');
   assert.strictEqual(back.voice.bailian.apiKey, 'bk');
 
@@ -207,12 +209,36 @@ test('无密钥文件导入：本机已有密钥被保留（不会被一次导�
   const pub = LF_SPLIT_SECRETS(fullSettingsWithKeys()).pub;
   // 导入端顺序：先校验收敛，再按需把本机密钥合并回来
   const checked = LF_VALIDATE_SETTINGS(clone(pub));
-  const local = { providers: { p1: 'sk-SECRET-1', p2: 'deepl-SECRET-2' }, voice: { bailian: 'sk-VOICE-KEY', openai: '' } };
+  const local = LF_SPLIT_SECRETS(fullSettingsWithKeys()).secrets;
   const merged = LF_APPLY_SECRETS(checked.settings, local);
 
   assert.strictEqual(merged.providers[0].apiKey, 'sk-SECRET-1');
   assert.strictEqual(merged.providers[1].apiKey, 'deepl-SECRET-2');
   assert.strictEqual(merged.voice.bailian.apiKey, 'sk-VOICE-KEY');
+});
+
+test('无密钥导入：仅对同类型和同来源回填，拒绝未绑定的旧本地密钥', () => {
+  const { pub, secrets } = LF_SPLIT_SECRETS(fullSettingsWithKeys());
+  const changed = clone(pub);
+  changed.providers[0].baseUrl = 'https://other.example.test/v1';
+  changed.providers[1].plan = 'pro';
+  changed.voice.bailian.baseUrl = 'https://other-asr.example.test';
+  const imported = LF_APPLY_SECRETS(changed, secrets);
+  assert.ok(imported.providers.every((provider) => !provider.apiKey));
+  assert.ok(!imported.voice.bailian.apiKey);
+  const sameOrigin = clone(pub);
+  sameOrigin.providers[0].baseUrl = 'https://API.X:443/v2';
+  assert.strictEqual(LF_APPLY_SECRETS(sameOrigin, secrets).providers[0].apiKey, 'sk-SECRET-1');
+  assert.strictEqual(LF_APPLY_SECRETS(pub, { providers: { p1: 'unbound' } }).providers[0].apiKey, undefined);
+});
+
+test('站点规则与黑名单统一处理 www、大小写、端口和尾点', () => {
+  const settings = LF_VALIDATE_SETTINGS({ blacklist: ['https://WWW.Example.test.:8443/a'],
+    siteRules: { 'WWW.Test.example': { auto: true } } }).settings;
+  assert.deepStrictEqual(settings.blacklist, ['example.test']);
+  assert.deepStrictEqual(Object.keys(settings.siteRules), ['test.example']);
+  assert.equal(LF_IS_BLOCKED_SITE(settings, 'https://www.example.test/b'), true);
+  assert.equal(LF_IS_BLOCKED_SITE(settings, 'https://sub.example.test'), false);
 });
 
 test('含密钥的旧文件导入：以文件为准（不依赖本机残留）', () => {

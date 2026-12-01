@@ -7,6 +7,8 @@
 (function (g) {
   'use strict';
 
+  const marks = new Map();
+
   /** 按设置给译文元素上色 / 字号 / 徽标 */
   function applyStyleTo(el, settings) {
     const s = (settings && settings.style) || {};
@@ -30,22 +32,45 @@
     doc.querySelectorAll('lf-translation').forEach((el) => applyStyleTo(el, settings));
   }
 
-  /**
-   * 把译文落到块上。
-   * bilingual：在块后插入 <lf-translation>；replace：原文收进 <lf-original>、译文放 <lf-text>；
-   * hover：只挂 data-lf-hoverText，由鼠标事件出 tooltip。
-   * @param {Element} block 目标块
-   * @param {?string} translated null 表示翻译失败（双语模式下插一条错误占位）
-   * @param {object} settings 当前设置（读 displayMode / style）
-   */
-  function applyTranslation(block, translated, settings) {
-    const mode = (settings && settings.displayMode) || 'bilingual';
-    block.dataset.lfDone = '1';
+  function removeTranslation(block) {
+    const mark = marks.get(block);
+    if (!mark) return;
+    marks.delete(block);
+    mark.output?.remove();
+    const original = mark.original;
+    if (original?.parentNode === block) {
+      while (original.firstChild) block.insertBefore(original.firstChild, original);
+      original.remove();
+    }
+    block.classList.remove('lf-replaced', 'lf-hoverable');
+    delete block.dataset.lfMarked;
+    delete block.dataset.lfDone;
+    delete block.dataset.lfHoverText;
+  }
 
-    if (translated == null) {
-      if (mode === 'bilingual' && !(block.nextElementSibling && block.nextElementSibling._lf)) {
+  function isCurrent(block, source) {
+    const mark = marks.get(block);
+    if (!mark?.success || mark.source !== source) return false;
+    if (mark.mode === 'replace') return mark.original.parentNode === block && mark.output.parentNode === block;
+    if (mark.mode === 'bilingual') return mark.output === block.nextElementSibling;
+    return block.classList.contains('lf-hoverable');
+  }
+
+  function applyTranslation(block, translated, settings, source) {
+    const mode = (settings && settings.displayMode) || 'bilingual';
+    const existing = marks.get(block);
+    if (existing?.mode === mode && isCurrent(block, source)) return;
+    removeTranslation(block);
+    const success = typeof translated === 'string' && !!translated.trim();
+    const mark = { mode, source, success };
+    marks.set(block, mark);
+    block.dataset.lfMarked = '1';
+    if (success) block.dataset.lfDone = '1';
+
+    if (!success) {
+      if (mode === 'bilingual') {
         const err = makeTranslationEl('⚠ 此段翻译失败', true, settings);
-        err._lf = true;
+        mark.output = err;
         block.after(err);
         requestAnimationFrame(() => err.classList.add('lf-in'));
       }
@@ -53,24 +78,19 @@
     }
 
     if (mode === 'bilingual') {
-      const next = block.nextElementSibling;
-      if (next && next.tagName === 'LF-TRANSLATION') return;
       const el = makeTranslationEl(translated, false, settings);
+      mark.output = el;
       block.after(el);
       requestAnimationFrame(() => el.classList.add('lf-in'));
     } else if (mode === 'replace') {
-      if (!block.querySelector(':scope > lf-original')) {
-        const holder = document.createElement('lf-original');
-        holder.setAttribute('data-lf-skip', '1');
-        while (block.firstChild) holder.appendChild(block.firstChild);
-        block.appendChild(holder);
-      }
-      if (!block.querySelector(':scope > lf-text')) {
-        const t = document.createElement('lf-text');
-        t.setAttribute('data-lf-skip', '1');
-        t.textContent = translated;
-        block.appendChild(t);
-      }
+      const holder = mark.original = document.createElement('lf-original');
+      holder.setAttribute('data-lf-skip', '1');
+      while (block.firstChild) holder.appendChild(block.firstChild);
+      block.appendChild(holder);
+      const t = mark.output = document.createElement('lf-text');
+      t.setAttribute('data-lf-skip', '1');
+      t.textContent = translated;
+      block.appendChild(t);
       block.classList.add('lf-replaced');
     } else { // hover
       block.dataset.lfHoverText = translated;
@@ -78,5 +98,39 @@
     }
   }
 
-  g.LF_MARKS = { applyStyleTo, makeTranslationEl, reapplyStyles, applyTranslation };
+  function originalOf(block) {
+    const original = marks.get(block)?.original;
+    return original?.parentNode === block ? original : undefined;
+  }
+
+  function markedAncestor(element) {
+    const block = element?.closest?.('[data-lf-marked]');
+    return marks.has(block) ? block : null;
+  }
+
+  function pruneRemoved(node) {
+    if (node.nodeType !== 1 || node.isConnected) return;
+    removeTranslation(node);
+    node.querySelectorAll('[data-lf-marked]').forEach(removeTranslation);
+  }
+
+  function restoreAll(doc) {
+    for (const block of marks.keys()) removeTranslation(block);
+    // An extension reload can leave the previous content script's markup in the page.
+    doc.querySelectorAll('lf-translation[data-lf-skip]').forEach((el) => el.remove());
+    doc.querySelectorAll('[data-lf-done],[data-lf-marked]').forEach((block) => {
+      block.querySelectorAll(':scope > lf-original[data-lf-skip]').forEach((original) => {
+        while (original.firstChild) block.insertBefore(original.firstChild, original);
+        original.remove();
+      });
+      block.querySelectorAll(':scope > lf-text[data-lf-skip]').forEach((output) => output.remove());
+      block.classList.remove('lf-replaced', 'lf-hoverable');
+      delete block.dataset.lfMarked;
+      delete block.dataset.lfDone;
+      delete block.dataset.lfHoverText;
+    });
+  }
+
+  g.LF_MARKS = { applyStyleTo, makeTranslationEl, reapplyStyles, applyTranslation, originalOf, markedAncestor,
+    isCurrent, removeTranslation, pruneRemoved, restoreAll };
 })(globalThis);

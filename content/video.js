@@ -7,7 +7,7 @@
  *      渲染滚动字幕条与「直播翻译中」徽标
  * 覆盖层为类纸风格：浅纸底 + 墨字，视频画面上像贴了一张字幕纸条。
  */
-/* global LF_DEFAULTS, LF_MERGE, LF_DOM */
+/* global LF_DEFAULTS, LF_MERGE, LF_DOM, LF_IS_BLOCKED_SITE */
 (() => {
   'use strict';
   if (!window.chrome || !chrome.runtime || !chrome.runtime.id) return;
@@ -30,6 +30,8 @@
     clearTimer: null,
     hideStyle: null,     // 隐藏原生字幕的 <style>
     live: false,
+    gen: null,
+    siteAllowed: false
   };
 
   /** 各站点字幕选择器（container 用于观察，line 用于取文本） */
@@ -53,22 +55,30 @@
   // 与 content.js / 设置页共用同一份实现（shared/dom-utils.js）
   const send = LF_DOM.send;
 
-  async function loadSettings() {
-    // 只取公开设置（不含 apiKey）
-    const r = await send({ type: 'lf:getSettings' });
-    state.settings = LF_MERGE(LF_DEFAULTS, (r && r.ok && r.settings) ? r.settings : {});
-    return state.settings;
-  }
-
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync' || !changes.settings) return;
-    state.settings = LF_MERGE(LF_DEFAULTS, changes.settings.newValue || {});
-    applyEnabled();
+    applySettings(changes.settings.newValue || {});
   });
+
+  function applySettings(settings) {
+    const wasEnabled = videoEnabled();
+    const previousProfile = captionProfile(state.settings);
+    const previousStyle = bilingual();
+    state.settings = LF_MERGE(LF_DEFAULTS, settings);
+    state.siteAllowed = !LF_IS_BLOCKED_SITE(state.settings, location.hostname);
+    if (!state.siteAllowed) endLiveVideo();
+    const enabled = videoEnabled();
+    const refresh = previousProfile !== captionProfile(state.settings) || previousStyle !== bilingual();
+    const current = state.lastOrig;
+    if (refresh || !enabled) resetCaption();
+    if (enabled && !wasEnabled) start();
+    else if (!enabled && wasEnabled) stop();
+    else if (enabled && refresh && current) handleSubtitleText(current);
+  }
 
   function videoEnabled() {
     const vs = state.settings && state.settings.videoSubtitle;
-    return !!(vs && vs.enabled !== false);
+    return !!(state.siteAllowed && vs && vs.enabled !== false);
   }
 
   function bilingual() {
@@ -117,6 +127,14 @@
 
   const transCache = new Map(); // 原文 -> 译文（会话级小缓存；跨请求缓存由 background 负责）
 
+  function captionProfile(settings) {
+    if (!settings) return '';
+    const providers = (settings.providers || []).filter((provider) => provider.enabled !== false);
+    const active = providers.find((provider) => provider.id === settings.activeProviderId) || providers[0] || {};
+    return JSON.stringify([settings.sourceLang, settings.targetLang, active.id, active.type, active.baseUrl,
+      active.model, active.plan, active.temperature, active.promptTemplate, settings.advanced?.cacheEnabled]);
+  }
+
   /**
    * 字幕请求调度状态。
    * 背景：YouTube / Bilibili 的 CC 是「逐词追加」的，原来每变一次就发一次翻译请求，
@@ -124,48 +142,56 @@
    *   新的一句 → 60ms 后立刻翻译首段（保证字幕不滞后一整句）
    *   同句增长 → 等文本稳定 500ms 再刷新一次（通常整句只刷新 1~2 次）
    */
-  const sub = { timer: null, seq: 0, cueText: '', translatedFor: '' };
+  const sub = { timer: null, seq: 0, revision: 0, cueText: '' };
 
-  async function translateLine(text) {
+  function resetCaption() {
+    sub.revision++;
+    sub.seq++;
+    clearTimeout(sub.timer);
+    clearTimeout(state.clearTimer);
+    state.lastOrig = '';
+    sub.cueText = '';
+    transCache.clear();
+    if (state.ui) state.ui.line.classList.add('hidden');
+  }
+
+  async function translateLine(text, revision) {
     if (transCache.has(text)) return transCache.get(text);
     const r = await send({ type: 'lf:translate', texts: [text] });
     if (r && r.ok && r.results && r.results[0] != null) {
-      transCache.set(text, r.results[0]);
-      if (transCache.size > 300) transCache.delete(transCache.keys().next().value);
+      if (revision === sub.revision && state.settings.advanced?.cacheEnabled !== false) {
+        transCache.set(text, r.results[0]);
+        if (transCache.size > 300) transCache.delete(transCache.keys().next().value);
+      }
       return r.results[0];
     }
     return null;
   }
 
-  function requestLine(t) {
-    if (state.lastOrig !== t) return;      // 已被更新的字幕顶替
-    if (sub.translatedFor === t) {
-      // 同一句再次出现（A→B→A）：别再发请求，但必须把缓存译文补上，否则停在「…」
-      const hit = transCache.get(t);
-      if (hit != null) renderCurrent(t, hit);
-      return;
-    }
-    const mySeq = ++sub.seq;
-    translateLine(t).then((tr) => {
-      if (mySeq !== sub.seq || state.lastOrig !== t) return;
+  function requestLine(t, seq) {
+    if (!videoEnabled() || seq !== sub.seq) return;
+    translateLine(t, sub.revision).then((tr) => {
+      if (seq !== sub.seq || !videoEnabled()) return;
       if (tr == null) { renderCurrent(t, '⚠ 翻译失败', true); return; }
-      sub.translatedFor = t;
       renderCurrent(t, tr);
     });
   }
 
   function handleSubtitleText(text) {
+    if (!videoEnabled()) return;
     const t = String(text || '').replace(/\s+/g, ' ').trim();
-    if (!t || t === state.lastOrig) return;
-    state.lastOrig = t;
+    if (!t) return;
     clearTimeout(state.clearTimer);
+    if (t === state.lastOrig) return;
+    const seq = ++sub.seq;
+    state.lastOrig = t;
     hideNativeCaptions();
     renderCurrent(t, null);
 
     const sameCue = !!(sub.cueText && t.indexOf(sub.cueText) === 0);
     sub.cueText = t;
     clearTimeout(sub.timer);
-    sub.timer = setTimeout(() => requestLine(t), sameCue ? 500 : 60);
+    sub.timer = setTimeout(() => requestLine(t, seq), sameCue ? 500 : 60);
   }
 
   function clearCurrentSoon() {
@@ -174,7 +200,8 @@
       if (state.ui) state.ui.line.classList.add('hidden');
       state.lastOrig = '';
       sub.cueText = '';        // 下一句按「新的一句」立即翻译
-      sub.translatedFor = '';  // 必须一起清：否则同一句再次出现会命中旧去重，永远停在「…」
+      sub.seq++;
+      clearTimeout(sub.timer);
     }, 400);
   }
 
@@ -185,15 +212,17 @@
     if (!conf || state.obs) return;
 
     const attach = (container) => {
-      state.obs = new MutationObserver(() => {
+      const read = () => {
         const lines = document.querySelectorAll(conf.line);
         if (!lines.length) { clearCurrentSoon(); return; }
         const texts = [];
         lines.forEach((l) => { const t = (l.textContent || '').trim(); if (t) texts.push(t); });
         if (texts.length) handleSubtitleText(texts.join(' '));
         else clearCurrentSoon();
-      });
+      };
+      state.obs = new MutationObserver(read);
       state.obs.observe(container, { childList: true, subtree: true, characterData: true });
+      read();
     };
 
     const container = document.querySelector(conf.container);
@@ -210,23 +239,59 @@
 
   /* ---------- 通用 HTML5：textTrack cuechange ---------- */
 
+  const videoTracks = new Map();
+  const hiddenTracks = new Map();
+
+  function restoreTrack(track) {
+    const mode = hiddenTracks.get(track);
+    hiddenTracks.delete(track);
+    if (mode && track.mode === 'hidden') track.mode = mode;
+  }
+
+  function removeTrackHooks(video, binding) {
+    binding.list.removeEventListener('addtrack', binding.update);
+    binding.list.removeEventListener('removetrack', binding.update);
+    binding.list.removeEventListener('change', binding.update);
+    video.removeEventListener('loadedmetadata', binding.update);
+    for (const [track, handler] of binding.listeners) {
+      track.removeEventListener('cuechange', handler);
+      restoreTrack(track);
+    }
+    videoTracks.delete(video);
+  }
+
   function hookGenericTracks() {
     const scan = () => {
+      for (const [video, binding] of videoTracks) if (!video.isConnected) removeTrackHooks(video, binding);
       document.querySelectorAll('video').forEach((v) => {
         const tts = v.textTracks;
-        if (!tts || v.__lfTT) return;
-        v.__lfTT = true;
-        const hook = () => {
-          for (let i = 0; i < tts.length; i++) {
-            const tt = tts[i];
-            if (tt.__lfCue) continue;
-            tt.__lfCue = true;
-            tt.addEventListener('cuechange', () => onCueChange(tt));
+        if (!tts || videoTracks.has(v)) return;
+        const listeners = new Map();
+        const update = () => {
+          const tracks = new Set(Array.from(tts).filter((track) => ['captions', 'subtitles'].includes(track.kind)));
+          for (const [track, handler] of listeners) {
+            if (tracks.has(track)) continue;
+            track.removeEventListener('cuechange', handler);
+            if (hiddenTracks.has(track)) clearCurrentSoon();
+            restoreTrack(track);
+            listeners.delete(track);
+          }
+          for (const track of tracks) {
+            if (!listeners.has(track)) {
+              const handler = () => onCueChange(track);
+              listeners.set(track, handler);
+              track.addEventListener('cuechange', handler);
+            }
+            if (track.mode === 'showing' && track.activeCues?.length) onCueChange(track);
+            if (track.mode === 'disabled' && hiddenTracks.delete(track)) clearCurrentSoon();
           }
         };
-        hook();
-        tts.addEventListener && tts.addEventListener('addtrack', hook);
-        v.addEventListener('loadedmetadata', hook);
+        videoTracks.set(v, { list: tts, listeners, update });
+        tts.addEventListener('addtrack', update);
+        tts.addEventListener('removetrack', update);
+        tts.addEventListener('change', update);
+        v.addEventListener('loadedmetadata', update);
+        update();
       });
     };
     scan();
@@ -236,10 +301,11 @@
 
   function onCueChange(tt) {
     if (!videoEnabled()) return;
-    if (tt.mode === 'disabled') return;
+    if (tt.mode === 'disabled') { hiddenTracks.delete(tt); return; }
     if (tt.mode === 'showing') {
+      hiddenTracks.set(tt, tt.mode);
       try { tt.mode = 'hidden'; } catch (e) { /* noop */ } // 由我们的覆盖层接管，避免原文重复
-    }
+    } else if (!hiddenTracks.has(tt)) return;
     const cues = tt.activeCues;
     if (!cues || !cues.length) { clearCurrentSoon(); return; }
     const parts = [];
@@ -674,7 +740,7 @@
           sync.sb = sync.ms.addSourceBuffer(sync.mime || 'video/webm');
           sync.sb.mode = 'segments';
         } catch (e) {
-          console.log('[LF-SYNC] addSourceBuffer 失败：' + ((e && e.message) || e));
+          console.log('[LF-SYNC] addSourceBuffer 失败');
         }
       }, { once: true });
       sync.video.play().catch(() => { /* noop */ });
@@ -859,7 +925,7 @@
       if (!cap) throw new Error('浏览器不支持 captureStream');
       stream = cap.call(v);
     } catch (e) {
-      console.log('[LF-SYNC] captureStream 失败（视频可能受保护）：' + ((e && e.message) || e));
+      console.log('[LF-SYNC] captureStream 失败（视频可能受保护）');
       return;
     }
     const track = stream && stream.getVideoTracks()[0];
@@ -919,7 +985,7 @@
         ? new MediaRecorder(vOnly, { mimeType: sync.mime, videoBitsPerSecond: sync.videoBps })
         : new MediaRecorder(vOnly);
     } catch (e) {
-      console.log('[LF-SYNC] MediaRecorder 创建失败：' + ((e && e.message) || e));
+      console.log('[LF-SYNC] MediaRecorder 创建失败');
       stopSyncVideo();
       return;
     }
@@ -959,6 +1025,7 @@
     window.removeEventListener('resize', positionSyncVideo);
     document.removeEventListener('fullscreenchange', positionSyncVideo);
     try { if (sync.rec && sync.rec.state !== 'inactive') sync.rec.stop(); } catch (e) { /* noop */ }
+    if (sync.stream) sync.stream.getTracks().forEach((track) => track.stop());
     try { if (sync.video && sync.video.playbackRate !== 1) sync.video.playbackRate = 1; } catch (e) { /* noop */ }
     try { if (sync.sb) sync.sb.abort(); } catch (e) { /* noop */ }
     try { if (sync.ms) sync.ms.endOfStream(); } catch (e) { /* noop */ }
@@ -980,6 +1047,15 @@
     pendingCaptions.length = 0;
   }
 
+  function endLiveVideo() {
+    state.live = false;
+    state.gen = null;
+    stopSyncVideo();
+    clearPendingCaptions();
+    hideLiveBadge();
+    if (state.ui) state.ui.stack.replaceChildren();
+  }
+
   /**
    * 处理一条直播字幕：若开了同步延迟，按「语音发生时刻 + 延迟」定时上屏；
    * 无延迟或时刻已过则立即上屏。运行提示（liveNotice）不参与定时。
@@ -988,8 +1064,6 @@
   function handleLiveCaption(msg) {
     const N = (state.settings && state.settings.voice && state.settings.voice.playbackDelayMs) || 0;
     const render = () => {
-      console.log('[LF-LIVE] 字幕上屏：original=' + JSON.stringify(msg.original)
-        + ' translated=' + JSON.stringify(msg.translated));
       // 无译文（translated=null）标红占位
       renderLiveLine(msg.original, msg.translated, msg.translated == null, false);
     };
@@ -1009,10 +1083,11 @@
   /* ============================== 消息 ============================== */
 
   chrome.runtime.onMessage.addListener((msg, sender, resp) => {
-    if (!msg || !msg.type) return false;
+    if (!msg || !msg.type || !state.siteAllowed) return false;
     switch (msg.type) {
       case 'lf:liveStarted':
         state.live = true;
+        state.gen = msg.gen;
         clearPendingCaptions();
         console.log('[LF-LIVE] liveStarted：覆盖层与徽标已就绪，等待音频分片…');
         showLiveBadge();
@@ -1029,31 +1104,21 @@
       case 'lf:liveCaption':
         // 不在这里置 live=true：停止后迟到的字幕会把状态改回去，徽标/按钮随之错乱。
         // 直播标记只由 lf:liveStarted / lf:liveEnd / lf:liveError 维护。
-        if (!state.live) { resp({ ok: true }); return false; }
+        if (!state.live || msg.gen !== state.gen) { resp({ ok: true }); return false; }
         handleLiveCaption(msg); // 内部按「语音时刻 + 同步延迟」定时上屏
-        resp({ ok: true });
-        return false;
-      case 'lf:liveLog':
-        // 全链路调试日志（background [LF-BG] / offscreen [LF-OFF] 转发而来）
-        console.log('%c' + (msg.line || ''), 'color:#38bdf8');
-        // 同时聚合到 window.__LF_LIVE_LOG__，方便在控制台整体导出排查
-        (window.__LF_LIVE_LOG__ = window.__LF_LIVE_LOG__ || []).push(msg.line || '');
-        if (window.__LF_LIVE_LOG__.length > 500) window.__LF_LIVE_LOG__.shift();
         resp({ ok: true });
         return false;
       case 'lf:liveNotice':
         // 转写/转码的运行状态与错误提示，直接显示在字幕区，避免"只有徽标没有字"
-        console.log('[LF-LIVE] 运行提示(' + (msg.level || 'info') + ')：' + (msg.text || ''));
+        if (!state.live || state.gen !== msg.gen) return false;
         renderLiveLine(msg.text || '', null, msg.level === 'error', true);
         resp({ ok: true });
         return false;
       case 'lf:liveEnd':
-        state.live = false;
+        if (state.gen && msg.gen && msg.gen !== state.gen) return false;
         console.log('[LF-LIVE] liveEnd：直播翻译已停止');
-        stopSyncVideo();          // 移除视频延迟覆盖层（原画面即刻恢复）
-        clearPendingCaptions();   // 丢弃未到展示时刻的字幕
-        hideLiveBadge();
-        if (state.ui) state.ui.stack.innerHTML = ''; // 清掉残留在画面上的历史字幕行
+        endLiveVideo();
+        if (msg.error) renderLiveLine(msg.error, null, true, true);
         resp({ ok: true });
         return false;
       default:
@@ -1083,23 +1148,19 @@
     clearInterval(state.playerTimer); state.playerTimer = null;
     clearInterval(state.subTimer); state.subTimer = null;
     clearInterval(state.ttTimer); state.ttTimer = null;
-    clearTimeout(sub.timer); sub.cueText = ''; sub.translatedFor = '';
+    for (const [video, binding] of videoTracks) removeTrackHooks(video, binding);
     if (state.obs) { state.obs.disconnect(); state.obs = null; }
     if (state.ro) { state.ro.disconnect(); state.ro = null; }
     restoreNativeCaptions();
     state.lastOrig = '';
     // 直播进行中时保留覆盖层（徽标/滚动字幕还在用）
     if (state.ui && !state.live) {
+      window.removeEventListener('resize', sizeFont);
       state.ui.host.remove();
       state.ui = null;
       unmarkPositioned(state.anchor); // 撤掉我们给宿主加的 position
       state.anchor = null;
     }
-  }
-
-  function applyEnabled() {
-    if (videoEnabled()) start();
-    else stop();
   }
 
   /* ============================== 调试钩子 ============================== */
@@ -1137,9 +1198,8 @@
   /* ============================== 初始化 ============================== */
 
   async function init() {
-    await loadSettings();
-    if ((state.settings.blacklist || []).indexOf(location.hostname) !== -1) return;
-    if (videoEnabled()) start();
+    const result = await send({ type: 'lf:getSettings' });
+    if (!state.settings && result && result.ok) applySettings(result.settings);
   }
 
   if (document.readyState === 'loading') {

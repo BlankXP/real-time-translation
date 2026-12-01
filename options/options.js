@@ -1,51 +1,43 @@
 /* BPFlow — 设置页逻辑 */
 /* global LF, LF_DEFAULTS, LF_MERGE, LF_PRESETS, LF_VOICE_PRESETS,
    LF_BAILIAN_MODELS, LF_BAILIAN_MODEL, LF_MIGRATE_VOICE, LF_MIGRATE_SETTINGS,
-   LF_VALIDATE_SETTINGS, LF_SPLIT_SECRETS, LF_APPLY_SECRETS, LF_MERGE_SECRETS, LF_VALIDATE_ENDPOINT, LF_DOM */
+   LF_VALIDATE_SETTINGS, LF_SPLIT_SECRETS, LF_APPLY_SECRETS, LF_VALIDATE_ENDPOINT, LF_SECRET_SCOPE,
+   LF_VOICE_SECRET_SCOPE, LF_NORMALIZE_HOST, LF_DOM */
 (() => {
   'use strict';
 
   const $ = (id) => document.getElementById(id);
 
-  /* 密钥只存 storage.local，公开设置存 storage.sync（不随 Chrome 账号同步） */
-  const SECRET_KEY = 'lf:secrets';
-
   // 转义与消息发送各只有一份实现（shared/dom-utils.js）
   const { esc, send } = LF_DOM;
 
   let S = null;            // 当前设置（含密钥，仅供本页编辑使用）
+  let baseline = null;     // 最近一次来自后台的完整设置
   let editingId = null;    // 正在编辑的引擎 id（null = 新增）
+  let editingProvider = null;
   let dlgType = 'openai';  // 对话框当前引擎类型
 
   /* ==================== 基础 ==================== */
 
-  async function readSecrets() {
-    try {
-      const o = await chrome.storage.local.get(SECRET_KEY);
-      return LF_MERGE_SECRETS({}, (o && o[SECRET_KEY]) || {});
-    } catch (e) { return LF_MERGE_SECRETS(); }
-  }
-
   async function load() {
-    const o = await chrome.storage.sync.get('settings');
-    let pub = LF_MIGRATE_SETTINGS(LF_MERGE(LF_DEFAULTS, (o && o.settings) || {}));
-    const split = LF_SPLIT_SECRETS(pub);
-    let secrets = await readSecrets();
-    if (split.hadKeys) {
-      // 一次性迁移：老版本把 API Key 存在 sync 里，搬到 local 并从 sync 抹掉。
-      // 本地写失败就先别动 sync —— 否则密钥会两边都没有。
-      secrets = LF_MERGE_SECRETS(secrets, split.secrets);
-      let persisted = false;
-      try {
-        await chrome.storage.local.set({ [SECRET_KEY]: secrets });
-        persisted = true;
-      } catch (e) { /* 保留 sync 里的旧值，下次打开设置页再试 */ }
-      if (persisted) {
-        try { await chrome.storage.sync.set({ settings: split.pub }); } catch (e) { /* 下次再清 */ }
-        pub = split.pub;
-      }
+    const readingSequence = saveSequence;
+    const before = JSON.stringify(S);
+    let incoming;
+    if (window.__LF_PREVIEW__) {
+      const o = await chrome.storage.sync.get('settings');
+      incoming = LF_MIGRATE_SETTINGS(LF_MERGE(LF_DEFAULTS, (o && o.settings) || {}));
+    } else {
+      const result = await send({ type: 'lf:getEditableSettings' });
+      if (!result || !result.ok) throw new Error((result && result.error) || '无法读取设置');
+      incoming = result.settings;
     }
-    S = LF_APPLY_SECRETS(pub, secrets);
+    if (pendingSaves || readingSequence !== saveSequence || before !== JSON.stringify(S)) {
+      refreshPending = true;
+      return false;
+    }
+    baseline = incoming;
+    S = structuredClone(baseline);
+    return true;
   }
 
   /**
@@ -53,26 +45,39 @@
    * @returns {Promise<boolean>} 是否真的写成功。失败时这里已经 toast 过原因，
    *   调用方**不要**再显示成功提示，否则用户会以为改动已生效（刷新后丢失）。
    */
-  async function save() {
-    const split = LF_SPLIT_SECRETS(S);
-    // 以当前表单为权威，直接覆盖写：S 里的 apiKey 在 load() 时已由本地密钥回填过，
-    // 因此「为空」就代表用户主动清空了它。若与旧值合并，被清掉的密钥会在下次加载时复活，
-    // 用户以为删干净了，后台却仍在用旧 Key 发请求。
+  let pendingSaves = 0;
+  let saveSequence = 0;
+  let refreshPending = false;
+  async function save(replaceCredentials = false) {
+    const draft = structuredClone(S);
+    const saveId = ++saveSequence;
+    pendingSaves++;
     try {
-      await chrome.storage.local.set({ [SECRET_KEY]: split.secrets });
-      await chrome.storage.sync.set({ settings: split.pub });
+      let result;
+      if (window.__LF_PREVIEW__) {
+        result = { ok: true, settings: LF_SPLIT_SECRETS(draft).pub };
+        await chrome.storage.sync.set({ settings: result.settings });
+      } else {
+        result = await send({ type: 'lf:saveSettings', baseline, settings: draft, replaceCredentials });
+      }
+      if (!result || !result.ok) throw new Error((result && result.error) || '后台服务不可用');
+      baseline = result.settings;
+      if (saveId === saveSequence && JSON.stringify(S) === JSON.stringify(draft)) S = structuredClone(baseline);
       return true;
     } catch (e) {
-      // 最常见的真实失败：storage.sync 单条 8KB 配额（多个引擎各带长提示词）。
-      // 不接住的话每个 await save() 都变成未捕获的 rejection —— 用户改什么都没反应，
-      // 也没有任何提示。这里不 rethrow：调用点都是 `await save(); render()`，
-      // 抛出去会连渲染一起跳过，界面反而停在半旧状态。
       const msg = String((e && e.message) || e);
+      if (saveId === saveSequence && JSON.stringify(S) === JSON.stringify(draft) && baseline) {
+        S = structuredClone(baseline);
+        if (!dlg().open) renderAll();
+      }
       toast(/quota/i.test(msg)
         ? '设置超出浏览器同步配额（单条 8KB）：请精简提示词或减少引擎数量'
         : '保存失败：' + msg, 'err');
       console.error('[LF] 保存设置失败', e);
       return false;
+    } finally {
+      pendingSaves--;
+      if (!pendingSaves && refreshPending) refreshSettings();
     }
   }
 
@@ -214,12 +219,13 @@
 
   function openDialog(p) {
     editingId = p ? p.id : null;
+    editingProvider = p ? structuredClone(p) : null;
     dlgType = p ? p.type : 'openai';
     $('dlg-title').textContent = p ? '编辑引擎' : '添加引擎';
     $('f-name').value = p ? p.name : '';
     $('f-baseurl').value = p ? (p.baseUrl || '') : '';
     $('f-model').value = p ? (p.model || '') : '';
-    $('f-apikey').value = p ? (p.apiKey || '') : '';
+    $('f-apikey').value = p && p.type === 'openai' ? (p.apiKey || '') : '';
     $('f-temp').value = p && p.temperature != null ? p.temperature : 0.1;
     $('f-prompt').value = p ? (p.promptTemplate || '') : '';
     $('f-deepl-key').value = p && p.type === 'deepl' ? (p.apiKey || '') : '';
@@ -245,9 +251,12 @@
       chip.addEventListener('click', () => {
         const pr = LF_PRESETS.find((x) => x.id === chip.dataset.id);
         if (!pr) return;
+        const previous = LF_SECRET_SCOPE({ type: 'openai', baseUrl: $('f-baseurl').value });
+        if (previous !== LF_SECRET_SCOPE({ type: 'openai', baseUrl: pr.baseUrl })) $('f-apikey').value = '';
         $('f-baseurl').value = pr.baseUrl;
         $('f-model').value = pr.model;
-        $('f-apikey').value = pr.apiKeyHint || $('f-apikey').value;
+        if (!$('f-apikey').value && pr.apiKeyHint) $('f-apikey').value = pr.apiKeyHint;
+        updateDlgBaseUrlHint();
         if (!$('f-name').value || editingId === null) $('f-name').value = pr.name;
         chip.parentElement.querySelectorAll('.preset-chip').forEach((c) => c.classList.toggle('active', c === chip));
       });
@@ -355,17 +364,23 @@
       };
     }
 
-    // 提交前的快照：写入失败时回滚。否则内存里已经多了一个引擎、存储里没有，
-    // 用户再点一次「保存」会重复添加同一个引擎（id 相同/条目翻倍）。
-    const snapshot = JSON.parse(JSON.stringify(S));
+    if (editingProvider && provider.apiKey && provider.apiKey === editingProvider.apiKey
+      && LF_SECRET_SCOPE(provider) !== LF_SECRET_SCOPE(editingProvider)) {
+      $(dlgType === 'deepl' ? 'f-deepl-key' : 'f-apikey').value = '';
+      return toast('接口来源已变更，请填写新接口的 API Key 后保存', 'err');
+    }
 
     if (editingId) {
       const idx = S.providers.findIndex((p) => p.id === editingId);
       if (idx !== -1) {
+        const current = S.providers[idx];
+        if (JSON.stringify({ ...current, enabled: true }) !== JSON.stringify({ ...editingProvider, enabled: true })) {
+          return toast('该引擎已在其他窗口更新，请重新打开编辑框', 'err');
+        }
         // 保留未在表单中出现的字段（如 enabled）
-        provider.enabled = S.providers[idx].enabled !== false;
+        provider.enabled = current.enabled !== false;
         S.providers[idx] = provider;
-      }
+      } else return toast('该引擎已在其他窗口删除，请重新打开设置', 'err');
     } else {
       S.providers.push(provider);
     }
@@ -374,8 +389,6 @@
     }
     const saved = await save();
     if (!saved) {
-      // 回滚并留在对话框：用户可以精简提示词后直接重试（save 已弹出失败原因）
-      S = snapshot;
       renderProviders();
       return;
     }
@@ -615,14 +628,9 @@
     bind('black-site-list', false);
   }
 
-  function normalizeHost(v) {
-    return String(v || '').trim().toLowerCase()
-      .replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '');
-  }
-
   $('btn-add-auto-site').addEventListener('click', async () => {
-    const h = normalizeHost($('site-auto-input').value);
-    if (!h || !h.includes('.')) return toast('请输入有效的域名，例如 example.com', 'err');
+    const h = LF_NORMALIZE_HOST($('site-auto-input').value);
+    if (!h) return toast('请输入有效的域名，例如 example.com', 'err');
     const rules = Object.assign({}, S.siteRules);
     rules[h] = Object.assign({}, rules[h], { auto: true });
     S.siteRules = rules;
@@ -630,8 +638,8 @@
     await save(); renderSiteLists();
   });
   $('btn-add-black-site').addEventListener('click', async () => {
-    const h = normalizeHost($('site-black-input').value);
-    if (!h || !h.includes('.')) return toast('请输入有效的域名，例如 example.com', 'err');
+    const h = LF_NORMALIZE_HOST($('site-black-input').value);
+    if (!h) return toast('请输入有效的域名，例如 example.com', 'err');
     if (!S.blacklist.includes(h)) S.blacklist = S.blacklist.concat([h]);
     $('site-black-input').value = '';
     await save(); renderSiteLists();
@@ -679,8 +687,9 @@
         const keyless = meta.hasSecrets === false;
         // 逐项校验并收敛：脏数值（如 advanced.maxCache = -1）会让后台缓存淘汰死循环卡死 SW
         const checked = LF_VALIDATE_SETTINGS(data);
-        S = keyless ? LF_APPLY_SECRETS(checked.settings, await readSecrets()) : checked.settings;
-        const saved = await save();
+        const currentSecrets = LF_SPLIT_SECRETS(baseline).secrets;
+        S = keyless ? LF_APPLY_SECRETS(LF_SPLIT_SECRETS(checked.settings).pub, currentSecrets) : checked.settings;
+        const saved = await save(!keyless);
         renderAll();
         if (checked.fixes.length) {
           console.warn('[LF] 导入时已修正以下异常项：\n' + checked.fixes.join('\n'));
@@ -688,12 +697,11 @@
         if (!saved) {
           // save() 已弹出具体失败原因（多为配额）。这里绝不能再说"已导入"：
           // 设置只在内存里生效，刷新设置页就没了。
-          console.warn('[LF] 导入的设置未能写入存储，刷新后会丢失');
           return;
         }
         const tips = [];
         if (checked.fixes.length) tips.push('修正 ' + checked.fixes.length + ' 项异常值（详见控制台）');
-        if (keyless) tips.push('文件不含密钥，已保留本机密钥');
+        if (keyless) tips.push('已保留与接口匹配的本机密钥');
         toast('设置已导入' + (tips.length ? '：' + tips.join('；') : ''), 'ok');
       } catch (err) {
         toast('导入失败：' + err.message, 'err');
@@ -706,9 +714,7 @@
   $('btn-reset').addEventListener('click', async () => {
     if (!confirm('确定恢复全部默认设置吗？引擎配置与站点规则都会被重置（API Key 将丢失）。')) return;
     S = JSON.parse(JSON.stringify(LF_DEFAULTS));
-    // 不再单独写一次 local：save() 会把「默认设置里的空密钥」一并写进 storage.local
-    // （LF_SPLIT_SECRETS(默认设置).secrets 同样是空结构），少一次不受 save 保护的写入
-    const saved = await save();
+    const saved = await save(true);
     renderAll();
     if (saved) toast('已恢复默认设置', 'ok');
   });
@@ -778,9 +784,9 @@
       chip.addEventListener('click', async () => {
         const p = LF_VOICE_PRESETS.find((x) => x.id === chip.dataset.id);
         if (!p) return;
-        S.voice = LF_MIGRATE_VOICE(Object.assign({}, S.voice, {
+        patchVoice({
           openai: { baseUrl: p.baseUrl, model: p.model, apiKey: (S.voice.openai || {}).apiKey || '' }
-        }));
+        });
         await save();
         renderVideoTab();
       });
@@ -805,7 +811,15 @@
 
   /** voice 局部更新（自动补迁移，保证两侧配置始终完整） */
   function patchVoice(patch) {
-    S.voice = LF_MIGRATE_VOICE(Object.assign({}, S.voice, patch));
+    const before = S.voice;
+    const voice = LF_MIGRATE_VOICE(Object.assign({}, before, patch));
+    for (const engine of ['bailian', 'openai']) {
+      if (LF_VOICE_SECRET_SCOPE(before, engine) !== LF_VOICE_SECRET_SCOPE(voice, engine)) {
+        voice[engine] = { ...voice[engine], apiKey: '' };
+        toast('语音转写接口已更换，请为新接口填写 API Key');
+      }
+    }
+    S.voice = voice;
   }
 
   $('v-seg-engine').addEventListener('click', async (e) => {
@@ -931,6 +945,15 @@
     renderAdvanced();
   }
 
+  async function refreshSettings() {
+    refreshPending = false;
+    try {
+      if (!await load()) return;
+      if (dlg().open) pendingExternal = true;
+      else renderAll();
+    } catch (error) { toast(error.message, 'err'); }
+  }
+
   async function init() {
     if (window.__LF_PREVIEW__) $('preview-badge').classList.remove('hidden');
     try {
@@ -939,19 +962,12 @@
       $('about-ver').textContent = m.version;
     } catch (e) { /* noop */ }
 
-    await load();
-    renderAll();
+    await refreshSettings();
 
-    chrome.storage.onChanged.addListener(async (changes, area) => {
-      if (area !== 'sync' || !changes.settings) return;
-      // S 必须始终跟上外部变更（弹窗改了语言、别的窗口改了引擎…），
-      // 否则这里保存时会把整份旧快照写回去，撤销对方的修改。
-      await load();            // 必须重新合并 local 里的密钥，否则会误显示「未配置密钥」
-      if (dlg().open) {        // 编辑中不重绘，避免冲掉用户正在输入的字段
-        pendingExternal = true;
-        return;
-      }
-      renderAll();
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (!((area === 'sync' && changes.settings) || (area === 'local' && changes['lf:secrets']))) return;
+      if (pendingSaves || JSON.stringify(S) !== JSON.stringify(baseline)) refreshPending = true;
+      else refreshSettings();
     });
   }
 

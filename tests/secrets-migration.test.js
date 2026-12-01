@@ -24,8 +24,8 @@ test('升级后首次 lf:getSettings：旧密钥先搬到 local，再从 sync �
 
   assert.ok(resp && resp.ok, '应返回设置');
   assert.ok(!JSON.stringify(resp.settings).includes('sk-OLD-KEY'), '响应里不能有密钥');
-  assert.strictEqual(ctx.local['lf:secrets'].providers.p1, 'sk-OLD-KEY', '旧 Key 应迁移到 local');
-  assert.strictEqual(ctx.local['lf:secrets'].voice.openai, 'sk-VOICE', '语音 Key 也应迁移');
+  assert.deepStrictEqual(ctx.local['lf:secrets'].providers.p1, { scope: 'openai https://api.x', key: 'sk-OLD-KEY' });
+  assert.deepStrictEqual(ctx.local['lf:secrets'].voice.openai, { scope: 'voice:openai https://api.openai.com', key: 'sk-VOICE' });
   assert.ok(!JSON.stringify(ctx.sync.settings).includes('sk-'), 'sync 里不应再有密钥');
   assert.strictEqual(ctx.sync.settings.providers[0].apiKey, undefined);
 });
@@ -33,7 +33,8 @@ test('升级后首次 lf:getSettings：旧密钥先搬到 local，再从 sync �
 test('迁移后完整设置（含密钥）仍能被后台自己读到并使用', async () => {
   const ctx = boot({ sync: { settings: OLD_SETTINGS } });
   await ctx.send({ type: 'lf:getSettings' });
-  const resp = await ctx.send({ type: 'lf:testProvider', providerId: 'p1' });
+  const resp = await ctx.send({ type: 'lf:testProvider', providerId: 'p1' },
+    { url: ctx.sandbox.chrome.runtime.getURL('options/options.html') });
 
   assert.ok(resp && resp.ok, '测试连接应成功：' + JSON.stringify(resp));
   const hit = ctx.calls.find((c) => /chat\/completions/.test(c.url));
@@ -70,7 +71,7 @@ test('本地写入失败后，下次调用会重试迁移', async () => {
   const resp = await ctx.send({ type: 'lf:getSettings' });
 
   assert.ok(resp && resp.ok);
-  assert.strictEqual(ctx.local['lf:secrets'].providers.p1, 'sk-OLD-KEY', '重试应把密钥落到本地');
+  assert.strictEqual(ctx.local['lf:secrets'].providers.p1.key, 'sk-OLD-KEY', '重试应把密钥落到本地');
   assert.strictEqual(ctx.sync.settings.providers[0].apiKey, undefined, '成功后才抹掉 sync');
   assert.ok(ctx.flags.localSetCalls >= 2, '应至少尝试过两次写入');
 });
