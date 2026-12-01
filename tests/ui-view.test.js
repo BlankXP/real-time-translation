@@ -3,7 +3,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { loadShared } = require('./helpers');
+const fs = require('node:fs');
+const path = require('node:path');
+const { ROOT, loadShared } = require('./helpers');
 
 loadShared('shared/dom-utils.js'); // ui-view 的 esc 复用这里的实现
 loadShared('content/ui-view.js');
@@ -14,6 +16,16 @@ const VIEW = { w: 1280, h: 800 };
 test('尺寸常量与样式表一致（改了 css 记得同步）', () => {
   assert.strictEqual(BALL_SIZE, 46);
   assert.strictEqual(PANEL_WIDTH, 292);
+});
+
+test('弹窗与设置页的语言选择具有关联标签', () => {
+  const popup = fs.readFileSync(path.join(ROOT, 'popup/popup.html'), 'utf8');
+  const options = fs.readFileSync(path.join(ROOT, 'options/options.html'), 'utf8');
+  assert.match(popup, /<label for="sel-source">/);
+  assert.match(popup, /<label for="sel-target">/);
+  assert.match(popup, /<button[^>]+id="btn-toggle"[^>]+aria-labelledby="toggle-title"/);
+  assert.match(options, /<label for="opt-source"/);
+  assert.match(options, /<label for="opt-target"/);
 });
 
 test('悬浮球夹取：视口内不动，越界贴边', () => {

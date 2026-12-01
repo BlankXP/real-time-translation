@@ -21,10 +21,12 @@
     site: null,          // 'youtube' | 'bilibili' | 'generic'
     anchor: null,        // 覆盖层锚定的播放器/容器
     ui: null,            // { host, root, stack, line, orig, trans, badge }
-    playerTimer: null,   // 播放器轮询
-    subTimer: null,      // 字幕容器等待轮询
+    player: null,
+    mainVideo: null,
+    discoveryObserver: null,
+    discoveryTimer: null,
+    captionContainer: null,
     obs: null,           // 字幕 MutationObserver
-    ttTimer: null,       // 通用 textTrack 扫描
     ro: null,            // ResizeObserver
     lastOrig: '',        // 上一条已渲染的字幕原文
     clearTimer: null,
@@ -49,6 +51,8 @@
     huya:     '#player-yy, #player',
     douyin:   '.basicPlayer, #player'
   };
+  const MEDIA_SELECTOR = ['video', 'bwp-video', 'bilibili-player', ...Object.values(PLAYER_SEL),
+    ...Object.values(SUBS).map((site) => site.container)].join(',');
 
   /* ============================== 基础工具 ============================== */
 
@@ -102,7 +106,7 @@
     return 'generic';
   }
 
-  function findPlayer(site) {
+  function findPlayer(site, mainVideo) {
     // 已知站点：优先用专属选择器（未命中继续走通用回退，播放器晚加载也能兜住）
     const sel = PLAYER_SEL[site];
     if (sel) {
@@ -110,7 +114,7 @@
       if (el) return el;
     }
     // 通用回退：主视频（面积最大者）最近的「已定位且足够大」的父级
-    const v = findMainVideo();
+    const v = mainVideo === undefined ? findMainVideo() : mainVideo;
     if (!v) return null;
     let p = v.parentElement;
     while (p && p !== document.body) {
@@ -118,9 +122,7 @@
       if (st.position !== 'static' && p.clientWidth > 200 && p.clientHeight > 120) return p;
       p = p.parentElement;
     }
-    const parent = v.parentElement || document.body;
-    markPositioned(parent);
-    return parent;
+    return v.parentElement || document.body;
   }
 
   /* ============================== 字幕翻译 ============================== */
@@ -207,34 +209,26 @@
 
   /* ---------- YouTube / Bilibili：DOM 观察 ---------- */
 
-  function observeDomSubtitles(site) {
+  function observeDomSubtitles(site, player) {
     const conf = SUBS[site];
-    if (!conf || state.obs) return;
-
-    const attach = (container) => {
-      const read = () => {
-        const lines = document.querySelectorAll(conf.line);
-        if (!lines.length) { clearCurrentSoon(); return; }
-        const texts = [];
-        lines.forEach((l) => { const t = (l.textContent || '').trim(); if (t) texts.push(t); });
-        if (texts.length) handleSubtitleText(texts.join(' '));
-        else clearCurrentSoon();
-      };
-      state.obs = new MutationObserver(read);
-      state.obs.observe(container, { childList: true, subtree: true, characterData: true });
-      read();
+    const container = (conf && player && (player.querySelector(conf.container) || document.querySelector(conf.container))) || null;
+    if (container === state.captionContainer) return;
+    state.obs?.disconnect();
+    if (state.captionContainer) {
+      resetCaption();
+      restoreNativeCaptions();
+    }
+    state.obs = null;
+    state.captionContainer = container;
+    if (!container) return;
+    const read = () => {
+      const texts = Array.from(container.querySelectorAll(conf.line), (line) => (line.textContent || '').trim()).filter(Boolean);
+      if (texts.length) handleSubtitleText(texts.join(' '));
+      else if (state.lastOrig) clearCurrentSoon();
     };
-
-    const container = document.querySelector(conf.container);
-    if (container) { attach(container); return; }
-
-    // 字幕容器可能要等用户开启 CC 后才出现，低频轮询等待
-    clearInterval(state.subTimer);
-    state.subTimer = setInterval(() => {
-      if (!videoEnabled()) { clearInterval(state.subTimer); state.subTimer = null; return; }
-      const c = document.querySelector(conf.container);
-      if (c) { clearInterval(state.subTimer); state.subTimer = null; attach(c); }
-    }, 1200);
+    state.obs = new MutationObserver(read);
+    state.obs.observe(container, { childList: true, subtree: true, characterData: true });
+    read();
   }
 
   /* ---------- 通用 HTML5：textTrack cuechange ---------- */
@@ -260,43 +254,39 @@
     videoTracks.delete(video);
   }
 
-  function hookGenericTracks() {
-    const scan = () => {
-      for (const [video, binding] of videoTracks) if (!video.isConnected) removeTrackHooks(video, binding);
-      document.querySelectorAll('video').forEach((v) => {
-        const tts = v.textTracks;
-        if (!tts || videoTracks.has(v)) return;
-        const listeners = new Map();
-        const update = () => {
-          const tracks = new Set(Array.from(tts).filter((track) => ['captions', 'subtitles'].includes(track.kind)));
-          for (const [track, handler] of listeners) {
-            if (tracks.has(track)) continue;
-            track.removeEventListener('cuechange', handler);
-            if (hiddenTracks.has(track)) clearCurrentSoon();
-            restoreTrack(track);
-            listeners.delete(track);
+  function syncGenericTracks(videos) {
+    const current = new Set(videos);
+    for (const [video, binding] of videoTracks) if (!current.has(video)) removeTrackHooks(video, binding);
+    for (const video of current) {
+      const list = video.textTracks;
+      if (!list || videoTracks.has(video)) continue;
+      const listeners = new Map();
+      const update = () => {
+        const tracks = new Set(Array.from(list).filter((track) => ['captions', 'subtitles'].includes(track.kind)));
+        for (const [track, handler] of listeners) {
+          if (tracks.has(track)) continue;
+          track.removeEventListener('cuechange', handler);
+          if (hiddenTracks.has(track)) clearCurrentSoon();
+          restoreTrack(track);
+          listeners.delete(track);
+        }
+        for (const track of tracks) {
+          if (!listeners.has(track)) {
+            const handler = () => onCueChange(track);
+            listeners.set(track, handler);
+            track.addEventListener('cuechange', handler);
           }
-          for (const track of tracks) {
-            if (!listeners.has(track)) {
-              const handler = () => onCueChange(track);
-              listeners.set(track, handler);
-              track.addEventListener('cuechange', handler);
-            }
-            if (track.mode === 'showing' && track.activeCues?.length) onCueChange(track);
-            if (track.mode === 'disabled' && hiddenTracks.delete(track)) clearCurrentSoon();
-          }
-        };
-        videoTracks.set(v, { list: tts, listeners, update });
-        tts.addEventListener('addtrack', update);
-        tts.addEventListener('removetrack', update);
-        tts.addEventListener('change', update);
-        v.addEventListener('loadedmetadata', update);
-        update();
-      });
-    };
-    scan();
-    clearInterval(state.ttTimer);
-    state.ttTimer = setInterval(scan, 2000);
+          if (track.mode === 'showing' && track.activeCues?.length) onCueChange(track);
+          if (track.mode === 'disabled' && hiddenTracks.delete(track)) clearCurrentSoon();
+        }
+      };
+      videoTracks.set(video, { list, listeners, update });
+      list.addEventListener('addtrack', update);
+      list.addEventListener('removetrack', update);
+      list.addEventListener('change', update);
+      video.addEventListener('loadedmetadata', update);
+      update();
+    }
   }
 
   function onCueChange(tt) {
@@ -444,13 +434,15 @@
   }
 
   function ensureOverlay(anchor, fixed) {
-    if (state.ui && state.ui.host.isConnected) return state.ui;
+    if (state.ui) {
+      if (state.anchor !== anchor || !state.ui.host.isConnected) mountOverlay(anchor, fixed);
+      return state.ui;
+    }
     document.querySelectorAll('#lf-video-host').forEach((n) => n.remove());
 
     const host = document.createElement('div');
     host.id = 'lf-video-host';
     host.setAttribute('data-lf-skip', '1');
-    host.style.position = fixed ? 'fixed' : 'absolute';
     host.style.inset = '0';
     host.style.pointerEvents = 'none';
     host.style.zIndex = '2147483000';
@@ -471,10 +463,6 @@
       </div>
     `;
 
-    state.anchor = anchor;
-    if (!fixed) markPositioned(anchor);
-    anchor.appendChild(host);
-
     state.ui = {
       host, root,
       stack: root.getElementById('lv-stack'),
@@ -488,15 +476,34 @@
     // 直播进行中重建覆盖层时（播放器重渲染可能销毁旧覆盖层），徽标保持可见
     if (state.live) state.ui.badge.classList.remove('hidden');
 
+    mountOverlay(anchor, fixed);
+    window.addEventListener('resize', sizeFont, { passive: true });
+    return state.ui;
+  }
+
+  function mountOverlay(anchor, fixed) {
+    if (state.anchor !== anchor) unmarkPositioned(state.anchor);
+    state.anchor = anchor;
+    if (!fixed) markPositioned(anchor);
+    state.ui.host.style.position = fixed ? 'fixed' : 'absolute';
+    anchor.appendChild(state.ui.host);
     sizeFont();
-    if (state.ro) state.ro.disconnect();
+    state.ro?.disconnect();
     try {
       state.ro = new ResizeObserver(sizeFont);
       state.ro.observe(anchor);
     } catch (e) { /* noop */ }
-    window.addEventListener('resize', sizeFont, { passive: true });
+  }
 
-    return state.ui;
+  function removeOverlay() {
+    if (!state.ui) return;
+    window.removeEventListener('resize', sizeFont);
+    state.ro?.disconnect();
+    state.ro = null;
+    state.ui.host.remove();
+    state.ui = null;
+    unmarkPositioned(state.anchor);
+    state.anchor = null;
   }
 
   function sizeFont() {
@@ -670,6 +677,7 @@
     try { all = root.querySelectorAll('*'); } catch (e) { return out; }
     for (let i = 0; i < all.length && out.length < 20; i++) {
       const el = all[i];
+      if (el.hasAttribute('data-lf-skip')) continue;
       if (el.tagName === 'VIDEO') { out.push(el); continue; }
       // open Shadow Root 宿主（bwp-video 等自定义元素）：进其内部继续找
       if (el.shadowRoot) {
@@ -704,6 +712,10 @@
       }
       vids = deepVideos.list;
     }
+    return largestVideo(vids);
+  }
+
+  function largestVideo(vids) {
     if (!vids.length) return null;
     let best = null, bestArea = 0;
     for (const v of vids) {
@@ -1128,39 +1140,81 @@
 
   /* ============================== 启停 ============================== */
 
+  function refreshPlayers() {
+    if (!videoEnabled()) return;
+    const site = detectSite();
+    const videos = document.querySelectorAll('video');
+    const mainVideo = largestVideo(videos);
+    let player = findPlayer(site, mainVideo);
+    if (!player && SUBS[site] && document.querySelector(SUBS[site].container)) {
+      // 已找到站点字幕的页面才深查嵌入播放器，普通页面无需遍历整棵树。
+      player = findPlayer(site, largestVideo(deepFindVideos(document, 0)));
+    }
+    if (site !== state.site || player !== state.player || mainVideo !== state.mainVideo) {
+      resetCaption();
+      restoreNativeCaptions();
+    }
+    state.site = site;
+    state.player = player;
+    state.mainVideo = mainVideo;
+    if (player) ensureOverlay(player, player === document.body);
+    else if (state.live) ensureOverlay(document.body, true);
+    else removeOverlay();
+    observeDomSubtitles(site, player);
+    syncGenericTracks(site === 'generic' ? videos : []);
+  }
+
+  function isMediaChange(node) {
+    return node.nodeType === 1 && !node.hasAttribute('data-lf-skip')
+      && (node.matches(MEDIA_SELECTOR) || !!node.querySelector(MEDIA_SELECTOR));
+  }
+
+  function schedulePlayerRefresh() {
+    if (state.discoveryTimer !== null) return;
+    state.discoveryTimer = setTimeout(() => {
+      state.discoveryTimer = null;
+      refreshPlayers();
+    }, 40);
+  }
+
+  function onVideoMetadata(event) {
+    if (event.target.tagName === 'VIDEO' && event.target.isConnected) schedulePlayerRefresh();
+  }
+
   function start() {
-    state.site = detectSite();
-    clearInterval(state.playerTimer);
-    state.playerTimer = setInterval(() => {
-      if (!videoEnabled()) { clearInterval(state.playerTimer); state.playerTimer = null; return; }
-      const p = findPlayer(state.site);
-      if (p) ensureOverlay(p, false);
-    }, 1000);
-
-    const p0 = findPlayer(state.site);
-    if (p0) ensureOverlay(p0, false);
-
-    if (state.site === 'generic') hookGenericTracks();
-    else observeDomSubtitles(state.site);
+    state.discoveryObserver = new MutationObserver((records) => {
+      if (state.player?.isConnected === false || state.mainVideo?.isConnected === false
+        || state.captionContainer?.isConnected === false || state.ui?.host.isConnected === false) {
+        schedulePlayerRefresh();
+        return;
+      }
+      for (const { addedNodes, removedNodes } of records) {
+        if (Array.prototype.some.call(addedNodes, isMediaChange) || Array.prototype.some.call(removedNodes, isMediaChange)) {
+          schedulePlayerRefresh();
+          return;
+        }
+      }
+    });
+    state.discoveryObserver.observe(document.documentElement, { childList: true, subtree: true });
+    document.addEventListener('loadedmetadata', onVideoMetadata, true);
+    refreshPlayers();
   }
 
   function stop() {
-    clearInterval(state.playerTimer); state.playerTimer = null;
-    clearInterval(state.subTimer); state.subTimer = null;
-    clearInterval(state.ttTimer); state.ttTimer = null;
-    for (const [video, binding] of videoTracks) removeTrackHooks(video, binding);
-    if (state.obs) { state.obs.disconnect(); state.obs = null; }
-    if (state.ro) { state.ro.disconnect(); state.ro = null; }
+    state.discoveryObserver?.disconnect();
+    state.discoveryObserver = null;
+    clearTimeout(state.discoveryTimer);
+    state.discoveryTimer = null;
+    document.removeEventListener('loadedmetadata', onVideoMetadata, true);
+    syncGenericTracks([]);
+    state.obs?.disconnect();
+    state.obs = null;
+    state.captionContainer = null;
+    state.player = null;
+    state.mainVideo = null;
     restoreNativeCaptions();
-    state.lastOrig = '';
     // 直播进行中时保留覆盖层（徽标/滚动字幕还在用）
-    if (state.ui && !state.live) {
-      window.removeEventListener('resize', sizeFont);
-      state.ui.host.remove();
-      state.ui = null;
-      unmarkPositioned(state.anchor); // 撤掉我们给宿主加的 position
-      state.anchor = null;
-    }
+    if (!state.live) removeOverlay();
   }
 
   /* ============================== 调试钩子 ============================== */

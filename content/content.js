@@ -352,13 +352,13 @@
     const root = host.attachShadow({ mode: 'open' });
     root.innerHTML = `
       <style>${SHADOW_CSS}</style>
-      <div id="lf-ball" title="BPFlow 实时翻译">
-        <svg viewBox="0 0 24 24" fill="none">
+      <button type="button" id="lf-ball" aria-label="BPFlow 实时翻译" aria-controls="lf-panel" aria-expanded="false">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path d="M3 6.5h9M7.5 4v2.5c0 4.5-2 8-4.5 10M5 12.5c1.5 3 4 5 7 6" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
           <path d="M12.5 20.5l4-11 4 11M14 16.8h5" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
         <span class="dot"></span>
-      </div>
+      </button>
       <div id="lf-panel" class="hidden">
         <div class="head">
           <div class="brand"><span class="logo">译</span>BPFlow</div>
@@ -368,7 +368,7 @@
         <div class="msg hidden" id="lf-panel-msg"></div>
         <div class="body">
           <div class="field">
-            <span class="lbl">翻译至</span>
+            <label class="lbl" for="lf-sel-target">翻译至</label>
             <select id="lf-sel-target"></select>
           </div>
           <div class="field">
@@ -453,37 +453,61 @@
 
   function bindBall() {
     let drag = null;
+    let suppressClick = false;
     ui.ball.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || drag) return;
+      suppressClick = false;
       const rect = ui.ball.getBoundingClientRect();
-      drag = { sx: e.clientX, sy: e.clientY, ox: rect.left, oy: rect.top, moved: false };
+      drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: rect.left, oy: rect.top, moved: false };
       try { ui.ball.setPointerCapture(e.pointerId); } catch (err) { /* noop */ }
     });
     ui.ball.addEventListener('pointermove', (e) => {
-      if (!drag) return;
+      if (!drag || e.pointerId !== drag.id) return;
       const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
       if (!drag.moved && Math.hypot(dx, dy) < 5) return;
       drag.moved = true;
       ui.ball.classList.add('dragging');
       setBallPos({ x: drag.ox + dx, y: drag.oy + dy });
     });
-    ui.ball.addEventListener('pointerup', () => {
-      if (!drag) return;
-      const wasDrag = drag.moved;
+    const clearDrag = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
       drag = null;
       ui.ball.classList.remove('dragging');
-      if (!wasDrag) togglePanel();
-      else chrome.storage.sync.get('lf:ball').then((o) => {
+    };
+    ui.ball.addEventListener('pointerup', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      suppressClick = drag.moved;
+      clearDrag(e);
+      if (suppressClick) chrome.storage.sync.get('lf:ball').then((o) => {
         const data = o && o['lf:ball'] ? o['lf:ball'] : {};
         data.pos = state.ballPos;
-        chrome.storage.sync.set({ 'lf:ball': data });
+        return chrome.storage.sync.set({ 'lf:ball': data });
       }).catch(() => { /* noop */ });
+    });
+    ui.ball.addEventListener('pointercancel', clearDrag);
+    ui.ball.addEventListener('lostpointercapture', clearDrag);
+    ui.ball.addEventListener('click', (e) => {
+      if (e.detail > 0 && suppressClick) {
+        suppressClick = false;
+        return;
+      }
+      togglePanel();
     });
     window.addEventListener('resize', () => { if (state.ballPos) setBallPos(state.ballPos); });
   }
 
   function bindPanel() {
-    ui.btnClose.addEventListener('click', () => togglePanel(false));
+    const closePanel = () => {
+      togglePanel(false);
+      ui.ball.focus();
+    };
+    ui.btnClose.addEventListener('click', closePanel);
+    ui.panel.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closePanel();
+      }
+    });
     ui.btnOptions.addEventListener('click', () => { send({ type: 'lf:openOptions' }); });
     ui.btnGo.addEventListener('click', () => {
       if (state.translating) return;
@@ -674,6 +698,7 @@
       positionPanel();
     }
     ui.panel.classList.toggle('hidden', !show);
+    ui.ball.setAttribute('aria-expanded', String(show));
   }
 
   function positionPanel() {

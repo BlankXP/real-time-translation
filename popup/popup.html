@@ -29,10 +29,10 @@
     <!-- 主开关 -->
     <div class="toggle-card" id="toggle-card">
       <div class="toggle-info">
-        <span class="toggle-title">翻译此页面</span>
+        <span class="toggle-title" id="toggle-title">翻译此页面</span>
         <span class="toggle-sub" id="toggle-sub">点击开启，再次点击还原</span>
       </div>
-      <button class="switch" id="btn-toggle" role="switch" aria-checked="false">
+      <button class="switch" id="btn-toggle" role="switch" aria-checked="false" aria-labelledby="toggle-title">
         <span class="knob"></span>
       </button>
     </div>
@@ -40,7 +40,7 @@
     <!-- 语言选择 -->
     <div class="lang-row">
       <div class="lang-select">
-        <label>源语言</label>
+        <label for="sel-source">源语言</label>
         <select id="sel-source"></select>
       </div>
       <button class="swap" id="btn-swap" title="交换语言">
@@ -49,7 +49,7 @@
         </svg>
       </button>
       <div class="lang-select">
-        <label>目标语言</label>
+        <label for="sel-target">目标语言</label>
         <select id="sel-target"></select>
       </div>
     </div>
@@ -75,7 +75,7 @@
 
     <!-- 引擎 -->
     <div class="field">
-      <div class="field-label">翻译引擎</div>
+      <label class="field-label" for="sel-engine">翻译引擎</label>
       <div class="engine-row">
         <select id="sel-engine"></select>
         <a href="#" class="manage" id="btn-manage">管理</a>

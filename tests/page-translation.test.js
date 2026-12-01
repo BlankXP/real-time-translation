@@ -17,6 +17,7 @@ function bootPage(settings, texts = ['Original text']) {
   const documentEvents = new Map();
   const translations = new Map();
   const copied = [];
+  const syncWrites = [];
   let onMessage;
   let onSettings;
   let onMutation;
@@ -30,14 +31,17 @@ function bootPage(settings, texts = ['Original text']) {
   function element() {
     const classes = new Set();
     return {
-      style: {}, dataset: {}, offsetWidth: 20, offsetHeight: 20, events: new Map(),
+      style: {}, dataset: {}, offsetWidth: 20, offsetHeight: 20, events: new Map(), attributes: {},
       classList: {
         add: (...names) => names.forEach((name) => classes.add(name)), remove: (...names) => names.forEach((name) => classes.delete(name)),
         toggle: (name, on) => on ? classes.add(name) : classes.delete(name),
         contains: (name) => classes.has(name)
       },
+      focus() { this.focused = true; },
       remove() { mounted--; },
-      attachShadow: () => root, setAttribute() {}, addEventListener(type, fn) { this.events.set(type, fn); }, querySelectorAll: () => []
+      attachShadow: () => root, setAttribute(key, value) { this.attributes[key] = value; },
+      getBoundingClientRect: () => ({ left: 10, top: 10, width: 46, height: 46 }), setPointerCapture() {},
+      addEventListener(type, fn) { this.events.set(type, fn); }, querySelectorAll: () => []
     };
   }
   function node(id) {
@@ -54,7 +58,8 @@ function bootPage(settings, texts = ['Original text']) {
     navigator: { clipboard: { writeText: async (text) => copied.push(text) } },
     MutationObserver: class { constructor(fn) { onMutation = fn; } observe() {} disconnect() {} },
     chrome: { runtime: { id: 'test', onMessage: { addListener: (fn) => { onMessage = fn; } } },
-      storage: { sync: { get: async () => ({}) }, onChanged: { addListener: (fn) => { onSettings = fn; } } } },
+      storage: { sync: { get: async () => ({}), set: async (values) => { syncWrites.push(values); } },
+        onChanged: { addListener: (fn) => { onSettings = fn; } } } },
     setTimeout(fn, ms) { timers.set(++timerId, { fn, ms }); return timerId; },
     clearTimeout(id) { timers.delete(id); },
     requestAnimationFrame: setImmediate,
@@ -78,7 +83,7 @@ function bootPage(settings, texts = ['Original text']) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, file), 'utf8'), sandbox, { filename: file });
   }
   return {
-    marks, requests, block: blocks[0], blocks, mounted: () => mounted, node, copied,
+    marks, requests, block: blocks[0], blocks, mounted: () => mounted, node, copied, syncWrites, markup: () => root.innerHTML,
     send: (msg) => new Promise((resolve) => onMessage(msg, {}, resolve)),
     change: (oldValue, newValue) => onSettings({ settings: { oldValue, newValue } }, 'sync'),
     select(text) {
@@ -229,4 +234,30 @@ test('已翻译块可随原文更新，失败块可在后续页面变更时重�
   page.requests[2].resolve({ ok: true, results: ['Retried'] });
   await settle();
   assert.deepEqual(page.marks, ['First', null, 'Retried']);
+});
+
+test('悬浮球使用原生按钮，键盘激活、拖动和关闭各自保持正确状态', async () => {
+  const page = bootPage({});
+  await settle();
+  assert.match(page.markup(), /<button type="button" id="lf-ball"[^>]*aria-controls="lf-panel"[^>]*aria-expanded="false"/);
+  const ball = page.node('lf-ball');
+  const panel = page.node('lf-panel');
+  ball.events.get('click')({ detail: 0 });
+  assert.equal(ball.attributes['aria-expanded'], 'true');
+  panel.events.get('keydown')({ key: 'Escape', stopPropagation() {} });
+  assert.equal(ball.attributes['aria-expanded'], 'false');
+  assert.equal(ball.focused, true);
+
+  const start = { pointerId: 1, button: 0, clientX: 20, clientY: 20 };
+  ball.events.get('pointerdown')(start);
+  ball.events.get('pointermove')({ ...start, clientX: 40 });
+  ball.events.get('pointerup')(start);
+  ball.events.get('click')({ detail: 1 });
+  await settle();
+  assert.equal(ball.attributes['aria-expanded'], 'false');
+  assert.equal(page.syncWrites[0]['lf:ball'].pos.x, 30);
+  ball.events.get('pointerdown')(start);
+  ball.events.get('pointerup')(start);
+  ball.events.get('click')({ detail: 1 });
+  assert.equal(ball.attributes['aria-expanded'], 'true');
 });
