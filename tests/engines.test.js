@@ -3,7 +3,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { loadShared } = require('./helpers');
+const { loadShared, bootBackground } = require('./helpers');
 
 // 与 background.js 的 importScripts 顺序保持一致：顺序错了这里会先炸
 loadShared('shared/langs.js');
@@ -12,6 +12,46 @@ loadShared('shared/translate-core.js');
 loadShared('background/engines.js');
 
 const { callEngine, humanError, extractJsonArray, API, humanFetchError, fetchJSON } = globalThis.LF_ENGINES;
+
+test('Bing 冷启动并发共享鉴权，第一个调用者取消不影响其他批次', async () => {
+  let finishAuth;
+  let authSignal;
+  const ctx = bootBackground({ fetch: (url, opts) => {
+    if (url.endsWith('/auth')) {
+      authSignal = opts.signal;
+      return new Promise((resolve) => { finishAuth = resolve; });
+    }
+    const texts = JSON.parse(opts.body);
+    return { ok: true, text: async () => JSON.stringify(texts.map(({ Text }) => ({ translations: [{ text: Text }] }))) };
+  } });
+  const translate = (text, signal) => ctx.sandbox.LF_ENGINES.callEngine({ type: 'bing-free' }, [text], 'en', 'zh-CN', signal);
+  const first = new AbortController();
+  const cancelled = translate('first', first.signal);
+  const second = translate('second');
+  const third = translate('third', new AbortController().signal);
+  first.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.equal(authSignal.aborted, false);
+  assert.equal(ctx.calls.length, 1);
+  finishAuth({ ok: true, text: async () => 'test-token' });
+  assert.deepStrictEqual(Array.from(await second), ['second']);
+  assert.deepStrictEqual(Array.from(await third), ['third']);
+  assert.equal(ctx.calls.length, 3);
+});
+
+test('Bing 共享鉴权失败后，下一批请求可以重新鉴权', async () => {
+  let authCalls = 0;
+  const ctx = bootBackground({ fetch: async (url) => {
+    if (!url.endsWith('/auth')) return { ok: true, text: async () => '[{"translations":[{"text":"恢复"}]}]' };
+    if (++authCalls === 1) return { ok: false, status: 503 };
+    return { ok: true, text: async () => 'test-token' };
+  } });
+  const translate = (text) => ctx.sandbox.LF_ENGINES.callEngine({ type: 'bing-free' }, [text], 'en', 'zh-CN');
+  await Promise.all([assert.rejects(translate('one'), /503/), assert.rejects(translate('two'), /503/)]);
+  assert.equal(authCalls, 1);
+  assert.deepStrictEqual(Array.from(await translate('three')), ['恢复']);
+  assert.equal(authCalls, 2);
+});
 
 test('按 Service Worker 的加载顺序可正常挂载模块', () => {
   assert.ok(globalThis.LF && globalThis.LF_DEFAULTS);

@@ -3,7 +3,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { loadSlice } = require('./helpers');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { ROOT, loadSlice } = require('./helpers');
 
 const { createOrderedPipe } = loadSlice(
   'offscreen/offscreen.js',
@@ -17,6 +20,27 @@ function makePipe() {
   const pipe = createOrderedPipe((text, at) => out.push({ text, at }));
   return { out, pipe };
 }
+
+test('PCM 工作线程跨处理块连续切片，边界样本恰好出现一次', () => {
+  const messages = [];
+  let processor;
+  const sampleRate = 16000;
+  const begin = 128;
+  const sandbox = vm.createContext({ sampleRate, currentFrame: begin,
+    AudioWorkletProcessor: class { port = { postMessage: (data) => messages.push(data) }; },
+    registerProcessor: (name, cls) => { processor = new cls(); }
+  });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'offscreen/pcm-capture.js'), 'utf8'), sandbox);
+  const length = sampleRate * 5;
+  const source = Float32Array.from({ length: length * 2 + 50 }, (_, i) => i);
+  for (let i = 0; i < source.length; i += 127) {
+    sandbox.currentFrame = begin + i;
+    processor.process([[source.subarray(i, i + 127)]]);
+  }
+  assert.deepStrictEqual(messages.map(({ beganFrame }) => beganFrame), [begin, begin + length]);
+  assert.deepStrictEqual(Array.from(messages[0].pcm), Array.from(source.subarray(0, length)));
+  assert.deepStrictEqual(Array.from(messages[1].pcm), Array.from(source.subarray(length, 2 * length)));
+});
 
 test('顺序完成时按序立即交付', () => {
   const { out, pipe } = makePipe();

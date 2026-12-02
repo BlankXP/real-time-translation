@@ -80,16 +80,34 @@
   /* ---------- Bing（免费，Edge 同源接口） ---------- */
 
   let bingTokenCache = null; // {token, exp}
+  let bingTokenRequest;
 
-  async function bingToken(signal) {
-    const now = Date.now();
-    if (bingTokenCache && bingTokenCache.exp > now + 30000) return bingTokenCache.token;
-    const data = await fetchJSON('https://edge.microsoft.com/translate/auth', undefined, undefined, signal);
+  async function requestBingToken() {
+    const data = await fetchJSON('https://edge.microsoft.com/translate/auth');
     const token = typeof data === 'string' ? data.trim() : '';
     if (!token) throw new Error('无法获取 Bing 翻译令牌');
     // JWT 有效期约 10 分钟，保守按 8 分钟计
-    bingTokenCache = { token, exp: now + 8 * 60 * 1000 };
+    bingTokenCache = { token, exp: Date.now() + 8 * 60 * 1000 };
     return token;
+  }
+
+  async function bingToken(signal) {
+    signal?.throwIfAborted();
+    if (bingTokenCache && bingTokenCache.exp > Date.now() + 30000) return bingTokenCache.token;
+    bingTokenRequest ??= requestBingToken().finally(() => { bingTokenRequest = undefined; });
+    if (!signal) return bingTokenRequest;
+
+    // 单次调用取消时，只结束本次等待。共享请求使用 fetchJSON 自身的超时。
+    let cancel;
+    try {
+      return await new Promise((resolve, reject) => {
+        cancel = () => reject(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+        bingTokenRequest.then(resolve, reject);
+      });
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
   }
 
   async function callBing(texts, source, target, signal) {

@@ -654,7 +654,7 @@
     const withKeys = !!(($('chk-export-keys') || {}).checked);
     if (withKeys && !confirm('导出的文件将包含明文 API Key。\n请只在可信设备之间传输，避免经聊天工具 / 邮件 / 网盘转发。\n\n确定继续导出？')) return;
 
-    // 默认剥离密钥：项目在「密钥只存 storage.local、不随账号同步」上做了不少工作，
+    // 默认剥离密钥：密钥仅保存在扩展的本地凭据存储，不随账号同步，
     // 导出却把明文 Key 一起写进文件，是最常见的密钥外泄路径。默认与其它出口保持同一水位。
     const data = withKeys ? S : LF_SPLIT_SECRETS(S).pub;
     const payload = Object.assign({}, data, {

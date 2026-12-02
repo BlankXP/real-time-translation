@@ -3,7 +3,7 @@
  * 链路：background(chrome.tabCapture.getMediaStreamId) → 本文档 getUserMedia(tab)
  *       → <audio> 回放（保住用户听感）
  * 转写协议（由 background 解析 voice 配置后传入，本文档不再关心引擎选择逻辑）：
- *   HTTP 分片（openai / dashscope）：MediaRecorder 5 秒分片 → WAV 16k → POST 转写
+ *   HTTP 分片（openai / dashscope）：连续 PCM 采集 → 每 5 秒独立编码 WAV 16k → POST 转写
  */
 'use strict';
 
@@ -44,14 +44,6 @@ chrome.runtime.onMessage.addListener((msg, sender, resp) => {
   }
   return false;
 });
-
-function pickMime() {
-  const cands = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
-  for (const m of cands) {
-    try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) { /* noop */ }
-  }
-  return '';
-}
 
 async function startCapture(msg) {
   const { tabId, streamId, voice, gen } = msg;
@@ -139,10 +131,11 @@ async function startCapture(msg) {
   }
 }
 
-/** 同时在处理的分片数上限（解码 + 转写；不设上限会让延迟与额度一起失控） */
+/** 同时在处理的分片数上限（编码 + 转写；不设上限会让延迟与额度一起失控） */
 const PIPE_MAX_INFLIGHT = 2;
 /** 待处理队列上限（4 片 ≈ 20 秒）；超出丢弃最旧，避免字幕延迟无限累积 */
 const PIPE_MAX_QUEUE = 4;
+const ASR_SAMPLE_RATE = 16000;
 
 /**
  * 有序交付管道：分片可以乱序完成，但只能按 seq 顺序交付。
@@ -175,22 +168,13 @@ function createOrderedPipe(onDeliver) {
   };
 }
 
-/**
- * 滚动录音 + 转码：MediaRecorder 每片约 5 秒录成 webm，再解码重采样为 WAV(16kHz 单声道)。
- *
- * 为什么不直接用 AudioContext 采 PCM：offscreen 文档没有用户激活，
- * AudioContext 会停在 suspended 状态，ScriptProcessor 回调永不触发（也就没机会 resume）
- * → 一个采样都拿不到。而 decodeAudioData / OfflineAudioContext 是纯计算 API，
- * 不受自动播放策略影响，稳定可用。
- *
- * 不用 recorder.start(timeslice)：timeslice 分片除首片外缺少容器头，无法独立解码；
- * 每片独立 stop 出来的 blob 才是完整可解码的 webm。
- */
+/** 连续采集原始音轨，按样本数切片，每片独立编码为 WAV (16kHz 单声道)。 */
 function createWavRecorder(stream, tabId, voice, S, onFatal) {
-  const mime = pickMime();
-  let rec = null;
+  let context;
+  let node;
+  let cancelStart;
   let firstDone = false;
-  let recorderTimer;
+  let retryTimer;
 
   /**
    * 有序流水线。
@@ -220,17 +204,11 @@ function createWavRecorder(stream, tabId, voice, S, onFatal) {
     pipe.settle(seq, text, at);
   }
 
-  /** 处理一片：转码 → VAD → 转写，返回文本（空串表示无内容/失败，仍要占位保序） */
+  /** 处理一片：VAD → WAV 编码 → 转写，空文本也占位保序。 */
   async function processChunk(item) {
     const n = item.seq;
     if (S.stopped) return '';
-    log(tabId, '片#' + n + ' 开始处理：webm ' + item.blob.size + 'B');
-    const wav = await toWav16k(item.blob, tabId);
-    if (S.stopped) {
-      log(tabId, '片#' + n + ' 转码期间已停止，丢弃');
-      return '';
-    }
-    if (!wav) {
+    if (rmsOf(item.pcm) < 0.005 || !hasSpeech(item.pcm, ASR_SAMPLE_RATE)) {
       log(tabId, '片#' + n + ' 判定为静音或无语音，跳过转写');
       // 静音/无语音片：首片时提示一次，之后保持安静，避免刷屏
       if (!firstDone) {
@@ -239,7 +217,8 @@ function createWavRecorder(stream, tabId, voice, S, onFatal) {
       }
       return '';
     }
-    log(tabId, '片#' + n + ' 转码 WAV ' + wav.size + 'B（约' + Math.round((wav.size - 44) / 32000) + 's），送转写');
+    const wav = encodeWav(item.pcm, ASR_SAMPLE_RATE);
+    log(tabId, '片#' + n + ' WAV ' + wav.size + 'B，送转写');
     if (!firstDone) {
       firstDone = true;
       notice(tabId, 'info', '音频就绪（' + Math.round(wav.size / 1024) + 'KB / 片），正在转写…');
@@ -265,9 +244,9 @@ function createWavRecorder(stream, tabId, voice, S, onFatal) {
   }
 
   /** 入队（录制顺序即序号顺序） */
-  function enqueue(blob, beganAt) {
+  function enqueue(pcm, beganAt) {
     if (S.stopped) return;
-    const item = { seq: ++enqueueSeq, blob, beganAt };
+    const item = { seq: ++enqueueSeq, pcm, beganAt };
     queue.push(item);
     while (queue.length > PIPE_MAX_QUEUE) {
       const dropped = queue.shift();
@@ -285,48 +264,55 @@ function createWavRecorder(stream, tabId, voice, S, onFatal) {
    * 上报 + 退避重试；仍失败则明确告知已停用（用户至少知道该刷新页面）。
    */
   function failBegin() {
+    if (S.stopped) return;
     log(tabId, '录音器启动失败');
     if (recRetries < 3) {
       recRetries++;
       notice(tabId, 'error', '录音器初始化失败，' + recRetries + '/3 次，3 秒后重试');
-      recorderTimer = setTimeout(begin, 3000);
+      retryTimer = setTimeout(begin, 3000);
     } else {
       onFatal('录音器无法启动，直播转写已停止');
     }
   }
 
-  function begin() {
-    if (S.stopped) return;
-    const beganAt = Date.now(); // 本片录音起点（字幕对齐用）
-    try {
-      rec = mime
-        ? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 64000 })
-        : new MediaRecorder(stream);
-    } catch (e) {
-      failBegin();
-      return;
+  function closeSampler() {
+    if (node) {
+      node.port.onmessage = null;
+      node.port.close();
+      node.disconnect();
+      node = undefined;
     }
+    if (context) {
+      context.close().catch(() => {});
+      context = undefined;
+    }
+  }
 
-    const parts = [];
-    rec.ondataavailable = (e) => { if (e.data && e.data.size) parts.push(e.data); };
-    rec.onerror = () => { if (!S.stopped) onFatal('录音失败'); };
-    rec.onstop = () => {
-      if (parts.length) enqueue(new Blob(parts, { type: mime || 'audio/webm' }), beganAt);
-      if (!S.stopped) recorderTimer = setTimeout(begin, 120); // 片间极小间隙
-    };
+  async function begin() {
+    if (S.stopped) return;
+    let startupTimer;
     try {
-      rec.start();
+      // 采样分支独立于用户回放，选用无声输出以免依赖物理音频设备。
+      const sampler = context = new AudioContext({ sampleRate: ASR_SAMPLE_RATE, sinkId: { type: 'none' } });
+      const timeout = new Promise((resolve, reject) => {
+        cancelStart = () => reject(new Error('PCM 初始化中止'));
+        startupTimer = setTimeout(cancelStart, 3000);
+      });
+      await Promise.race([timeout, Promise.all([sampler.audioWorklet.addModule('pcm-capture.js'), sampler.resume()])]);
+      if (S.stopped) return;
+      const input = sampler.createMediaStreamSource(stream);
+      node = new AudioWorkletNode(sampler, 'bpflow-pcm', { channelCount: 1, channelCountMode: 'explicit' });
+      const clockBase = Date.now() - sampler.currentTime * 1000;
+      node.port.onmessage = ({ data: { pcm, beganFrame } }) => enqueue(pcm, Math.round(clockBase + beganFrame * 1000 / ASR_SAMPLE_RATE));
+      node.onprocessorerror = () => onFatal('录音失败');
+      input.connect(node).connect(sampler.destination);
     } catch (e) {
-      // start() 抛错同样要暴露：否则 onstop 永不触发，录音循环就此停摆
+      closeSampler();
       failBegin();
-      return;
+    } finally {
+      clearTimeout(startupTimer);
+      cancelStart = undefined;
     }
-    // 只有真正录起来才清零重试计数：放在构造成功之后会让「构造成功但 start 一直失败」
-    // 变成无限重试（每轮都清零）
-    recRetries = 0;
-    recorderTimer = setTimeout(() => {
-      try { if (rec.state === 'recording') rec.stop(); } catch (e) { /* noop */ }
-    }, 5000);
   }
 
   begin();
@@ -334,15 +320,16 @@ function createWavRecorder(stream, tabId, voice, S, onFatal) {
   return {
     stop() {
       S.stopped = true;
-      clearTimeout(recorderTimer);
+      clearTimeout(retryTimer);
+      cancelStart?.();
       queue.length = 0;
       pipe.reset();
-      try { if (rec && rec.state !== 'inactive') rec.stop(); } catch (e) { /* noop */ }
+      closeSampler();
     }
   };
 }
 
-/* ============================== 音频解码 / WAV 编码 ============================== */
+/* ============================== 语音活动检测 / WAV 编码 ============================== */
 
 /* ---------- 本地语音活动检测（VAD）参数 ---------- */
 const VAD_FRAME_RMS_GATE = 0.01;  // 帧能量门限（RMS）：低于此值视为无声帧
@@ -447,43 +434,6 @@ function hasSpeech(pcm, sr) {
  * webm/opus → WAV(16kHz 单声道)。
  * 整片接近静音或无人声特征时返回 null，调用方直接跳过，避免把无声片段送进 ASR 白烧额度。
  */
-async function toWav16k(blob, tabId) {
-  const decoded = await decodeAudio(blob);
-  const frames = Math.max(1, Math.ceil(decoded.duration * 16000));
-  const oc = new OfflineAudioContext(1, frames, 16000); // 单声道 + 16k：下混与重采样一次完成
-  const src = oc.createBufferSource();
-  src.buffer = decoded;
-  src.connect(oc.destination);
-  src.start(0);
-  const pcm = (await oc.startRendering()).getChannelData(0);
-
-  const rms = rmsOf(pcm);
-  if (rms < 0.005) {
-    log(tabId, '  解码 OK：' + decoded.duration.toFixed(1) + 's，响度 RMS=' + rms.toFixed(4)
-      + '（低于静音阈值 0.005），本地跳过');
-    return null;
-  }
-  // 本地 VAD：有声但无人声特征（噪声/音效等）同样跳过，不发转写请求
-  if (!hasSpeech(pcm, 16000)) {
-    log(tabId, '  解码 OK：' + decoded.duration.toFixed(1) + 's，响度 RMS=' + rms.toFixed(4)
-      + '，无人声特征（本地 VAD 判定），跳过');
-    return null;
-  }
-  log(tabId, '  解码 OK：' + decoded.duration.toFixed(1) + 's，响度 RMS=' + rms.toFixed(4));
-  return encodeWav(pcm, 16000);
-}
-
-async function decodeAudio(blob) {
-  const arr = await blob.arrayBuffer();
-  // 用 OfflineAudioContext 解码：只做计算不播放，不受自动播放策略限制
-  const probe = new OfflineAudioContext(1, 1, 16000);
-  try {
-    return await probe.decodeAudioData(arr);
-  } catch (e) {
-    throw new Error('音频解码失败（' + ((e && e.message) || '不支持该编码') + '）');
-  }
-}
-
 /** RMS 能量（抽样计算加速）：整片低于 0.005 视为静音，不送识别 */
 function rmsOf(pcm) {
   if (!pcm.length) return 0;
@@ -676,6 +626,7 @@ async function transcribeOpenAI(blob, v, base, signal) {
 async function transcribeDashScope(blob, v, base, signal) {
   // MIME 前缀按文档要求补全：data:audio/wav;base64,<data>
   const dataUrl = 'data:audio/wav;base64,' + (await blobToBase64(blob));
+  signal.throwIfAborted();
   const content = (v.audioField === 'input_audio')
     ? [{ type: 'input_audio', input_audio: { data: dataUrl } }]   // fun-asr / qwen3-asr 系
     : [{ audio: dataUrl }];                                        // Qwen-Audio 多模态原生风格（旧）

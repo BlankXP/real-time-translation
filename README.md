@@ -183,11 +183,11 @@ real-time-translation/
 
 - **消息流**：内容脚本收集文本块并去重 → 分批（16 条/批）发往 Service Worker → 按引擎特性再分片（Bing 20 条/请求、AI 模型 16 条 JSON 数组往返、Google/MyMemory 逐条）→ 并发池执行 → 结果按序回填
 
-- **缓存**：`引擎+模型+方向+文本+配置指纹`（Base URL / 提示词 / 账号类型 / 温度）哈希为键，内存 LRU + `chrome.storage.local` 持久化，上限可配置；「测试连接」强制绕缓存
+- **缓存**：`引擎+模型+方向+文本+配置指纹`（Base URL / 提示词 / 账号类型 / 温度）哈希为键。译文与最近访问顺序按桶合并写入 `chrome.storage.local`，写入失败时以最长 30 秒的间隔重试；「测试连接」强制绕缓存
 
-- **设置分层**：公开设置存 `chrome.storage.sync`（随账号同步）；API Key 单独存 `chrome.storage.local`，内容脚本与弹窗通过 `lf:getSettings` 只取公开设置，读不到密钥
+- **设置分层**：公开设置存 `chrome.storage.sync`（随账号同步）。API Key 存于仅限受信任上下文访问的本地凭据存储。旧版 Chrome 使用扩展源的 IndexedDB。内容脚本与弹窗通过 `lf:getSettings` 取得公开设置
 
-- **直播分片**：每 5 秒一片，并行上限 2、排队上限 4（超出丢最旧），结果按分片序号有序交付；后台按标签页串行翻译，保证同一场直播的字幕顺序
+- **直播分片**：连续采集标签页的原始音轨，每 5 秒生成一个独立的 16 kHz 单声道 WAV。转写并行上限 2、排队上限 4（超出丢最旧），结果按分片序号交付。后台按标签页串行翻译，保证同一场直播的字幕顺序
 
 - **无污染还原**：替换模式将原文收纳进隐藏的 `<lf-original>` 容器而非销毁，还原时原样迁回，页面事件监听不丢失
 
@@ -198,7 +198,7 @@ real-time-translation/
 项目没有构建步骤，改完直接「加载已解压的扩展程序」即可。提交前跑一次：
 
 ```bash
-npm install        # 仅首次：装 eslint（开发期依赖，不进入扩展包）
+npm ci             # 按锁文件安装开发期依赖
 npm run verify     # = npm run check && npm run lint && npm test
 ```
 
@@ -207,6 +207,19 @@ npm run verify     # = npm run check && npm run lint && npm test
 - `npm test` —— `node:test` 回归：设置校验（clamp / providers 清洗）、密钥拆分与回填、接口地址策略、语种探测、长文本切分与拼接、缓存键指纹、引擎分发与错误文案、直播分片有序交付、译文落地的三种模式（用最小 DOM 桩）
 
 测试与自检只用 node 内置能力；`eslint` 是唯一的开发期依赖，打包扩展时不需要 `node_modules`、`package.json`、`tests/`。
+
+### 浏览器集成与发布
+
+`npm run test:chrome` 使用 Chrome for Testing 和本机回环假服务，验证扩展安装、设置迁移、网页翻译与还原、标签页捕获授权、背景标签页音频、关闭与停止清理，以及 Worker 重启。录音测试直接读取上传的 WAV 并核对跨分片的音频标记。测试使用独立浏览器配置和合成音源，使用真实 `Alt+Shift+L` 快捷键授权捕获，需要可使用键盘输入的桌面会话。
+
+在 Windows PowerShell 中设置 Chrome for Testing 的路径后运行：
+
+```powershell
+$env:CHROME_PATH = 'C:\path\to\chrome-win64\chrome.exe'
+npm run test:chrome
+```
+
+GitHub Actions 的 **Release gate** 检查须在 `npm ci`、`npm run verify`、清单最低版本和运行时稳定版的 Chrome 集成检查均通过后才会通过。发版前查看对应 `v*` 标签的检查结果。其他发布工作流也可调用该门禁。
 
 ## 已知限制
 
@@ -222,7 +235,7 @@ npm run verify     # = npm run check && npm run lint && npm test
 
 - 视频字幕依赖视频自带 CC（无 CC 时可手动开启语音识别翻译）；Bilibili 字幕 DOM 若改版需更新选择器
 
-- 直播转写：OpenAI 兼容 / 百炼 JSON 协议均按约 5 秒分片，片间可能有极小概率漏词；画中画（PiP）窗口不显示字幕层
+- 直播转写：OpenAI 兼容 / 百炼 JSON 协议每 5 秒独立识别一段。跨越分片边界的词仍可能受识别上下文影响，画中画（PiP）窗口不显示字幕层
 
 - 直播语音翻译需配置转写引擎（免费文本引擎不含语音识别能力）；若提示「本页已有未释放的音频捕获」（常见于扩展重载后），刷新页面即可恢复
 

@@ -53,7 +53,7 @@
 
     try { els.ver.textContent = chrome.runtime.getManifest().version; } catch (e) { /* noop */ }
 
-    // 只取公开设置（不含 apiKey，密钥在 storage.local 由后台合并使用）
+    // 只取公开设置（不含 apiKey，密钥由后台从本地凭据存储合并）
     const pub = await send({ type: 'lf:getSettings' });
     state.settings = LF_MERGE(LF_DEFAULTS, (pub && pub.ok && pub.settings) ? pub.settings : {});
 

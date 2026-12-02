@@ -5,6 +5,7 @@
   "description": "BPFlow 实时翻译 —— Chrome MV3 扩展。无构建步骤；测试用 node 内置能力，lint 仅开发期依赖。",
   "scripts": {
     "test": "node --test \"tests/*.test.js\"",
+    "test:chrome": "node --test tests/chrome-integration.js",
     "check": "node scripts/syntax-check.js",
     "lint": "eslint .",
     "verify": "npm run check && npm run lint && npm test"

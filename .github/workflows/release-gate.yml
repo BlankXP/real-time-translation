@@ -1,0 +1,69 @@
+name: Release verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+
+  chrome:
+    name: Chrome (${{ matrix.channel }})
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [minimum, stable]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Download Chrome for Testing
+        shell: pwsh
+        env:
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          $minimum = (Get-Content manifest.json -Raw | ConvertFrom-Json).minimum_chrome_version
+          $milestone = if ($env:CHANNEL -eq 'stable') { 'STABLE' } else { $minimum }
+          $index = 'https://googlechromelabs.github.io/chrome-for-testing'
+          $version = (Invoke-RestMethod -Uri "$index/LATEST_RELEASE_$milestone").Trim()
+          $download = 'https://storage.googleapis.com/chrome-for-testing-public'
+          $zip = Join-Path $env:RUNNER_TEMP 'chrome.zip'
+          curl.exe --fail --silent --show-error --location --retry 3 --output $zip "$download/$version/win64/chrome-win64.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          "CHROME_PATH=$(Join-Path $env:RUNNER_TEMP 'chrome-win64/chrome.exe')" >> $env:GITHUB_ENV
+          "CHROME_EXPECTED_VERSION=$version" >> $env:GITHUB_ENV
+      - run: npm run test:chrome
+
+  release-gate:
+    name: Release gate
+    needs: [verify, chrome]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require Node and both Chrome checks
+        env:
+          VERIFY: ${{ needs.verify.result }}
+          CHROME: ${{ needs.chrome.result }}
+        run: test "$VERIFY" = success && test "$CHROME" = success

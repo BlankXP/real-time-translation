@@ -125,6 +125,7 @@ function offscreenHarness({ acquire, failRecorder = false, fetch } = {}) {
   const logs = [];
   let timerId = 0;
   let listener;
+  let sampler;
   const stats = { tracksStopped: 0, contextsClosed: 0, recordingsStarted: 0 };
   const tracks = { readyState: 'live', stop: () => stats.tracksStopped++, addEventListener() {} };
   const stream = { getAudioTracks: () => [tracks], getTracks: () => [tracks] };
@@ -137,12 +138,17 @@ function offscreenHarness({ acquire, failRecorder = false, fetch } = {}) {
       onMessage: { addListener(fn) { listener = fn; } }, sendMessage: (msg) => messages.push(msg) } },
     AudioContext: class {
       state = 'running';
+      currentTime = 0;
+      audioWorklet = { addModule: async () => { if (failRecorder) throw new Error('Recorder unavailable'); } };
       async resume() {}
       async close() { stats.contextsClosed++; }
+      createMediaStreamSource() { return { connect: (node) => node }; }
     },
-    MediaRecorder: class {
-      static isTypeSupported() { return true; }
-      start() { if (failRecorder) throw new Error('Recorder unavailable'); stats.recordingsStarted++; }
+    AudioWorkletNode: class {
+      constructor() { sampler = this; stats.recordingsStarted++; }
+      port = { close() {} };
+      connect() {}
+      disconnect() {}
     },
     setTimeout(fn, ms) { timers.set(++timerId, { fn, ms }); return timerId; },
     clearTimeout(id) { timers.delete(id); }
@@ -151,6 +157,7 @@ function offscreenHarness({ acquire, failRecorder = false, fetch } = {}) {
   vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: file });
   function send(msg) { return new Promise((resolve) => listener({ tabId: 1, gen: 'first', ...msg }, worker, resolve)); }
   return { stats, stream, messages, timers, logs,
+    emitSamples: (pcm, beganFrame) => sampler.port.onmessage?.({ data: { pcm, beganFrame } }),
     evaluate: (code) => vm.runInContext(code, sandbox),
     start: (delay = 0, gen = 'first') => send({ type: 'lf:off:start', streamId: 'mock',
       voice: { protocol: 'openai', baseUrl: 'http://localhost:9000/v1', playbackDelayMs: delay }, gen }),
@@ -190,7 +197,11 @@ test('等待延迟回放初始化时停止会立即释放音轨和 AudioContext'
 test('录音重试用尽会终止捕获，并上报对应会话代号', async () => {
   const offscreen = offscreenHarness({ failRecorder: true });
   assert.equal((await offscreen.start()).ok, true);
-  for (let retry = 0; retry < 3; retry++) offscreen.runTimer(3000);
+  for (let retry = 0; retry < 3; retry++) {
+    await turn();
+    offscreen.runTimer(3000);
+  }
+  await turn();
   assert.equal(offscreen.stats.tracksStopped, 1);
   assert.equal(offscreen.timers.size, 0);
   const error = offscreen.messages.find((msg) => msg.type === 'lf:off:stopped');
@@ -201,6 +212,31 @@ test('录音重试用尽会终止捕获，并上报对应会话代号', async ()
   assert.equal(offscreen.stats.tracksStopped, 1);
   await offscreen.stop('next');
   assert.equal(offscreen.stats.tracksStopped, 2);
+});
+
+test('慢转写最多两片在途、四片排队，停止后不再上传', async () => {
+  const pending = [];
+  const offscreen = offscreenHarness({ fetch: (url, { signal, body }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    pending.push({ signal, wav: body.get('file'), finish: () => resolve({ ok: true, json: async () => ({ text: '' }) }) });
+  }) });
+  assert.equal((await offscreen.start()).ok, true);
+  await turn();
+  const pcm = Float32Array.from({ length: 80000 }, (_, i) => 0.25 * Math.sin(2 * Math.PI * i / 80));
+  for (let i = 0; i < 10; i++) offscreen.emitSamples(pcm, i * pcm.length);
+  assert.equal(pending.length, 2);
+  for (let i = 3; i <= 6; i++) assert.ok(offscreen.logs.some((line) => line.includes('丢弃片#' + i + '（')));
+  assert.equal(pending[0].wav.size, 44 + 2 * pcm.length);
+  pending[0].finish();
+  await turn();
+  assert.equal(pending.length, 3);
+  assert.ok(offscreen.logs.some((line) => line.includes('片#7 WAV')));
+  await offscreen.stop();
+  await turn();
+  assert.ok(pending.slice(1).every(({ signal }) => signal.aborted));
+  offscreen.emitSamples(pcm, pcm.length * 10);
+  assert.equal(pending.length, 3);
+  assert.equal(offscreen.timers.size, 0);
 });
 
 test('百炼 HTTP 400 只有明确无语音才跳过，接口错误包含提示且不回显响应体', async () => {

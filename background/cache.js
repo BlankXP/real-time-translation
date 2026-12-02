@@ -5,11 +5,12 @@
   const LEGACY_KEY = 'lf:cache';
   const KEYS = Array.from({ length: 32 }, (_, i) => 'lf:cache:' + i);
   const MAX_BYTES = 2 * 1024 * 1024;
+  const SAVE_DELAY = 1000;
+  const MAX_RETRY_DELAY = 30000;
   const encoder = new TextEncoder();
   let current;
   let loading;
   let writes = Promise.resolve();
-  let timer;
 
   function queueWrite(task) {
     const operation = writes.then(task);
@@ -17,32 +18,44 @@
     return operation;
   }
 
-  function flush() {
-    clearTimeout(timer);
-    timer = undefined;
+  function cancelSave(cache) {
+    clearTimeout(cache.timer);
+    cache.timer = undefined;
+  }
+
+  function flush(cache = current) {
+    if (!cache) return Promise.resolve();
+    cancelSave(cache);
     return queueWrite(async () => {
-      const cache = current;
-      if (!cache) return;
+      if (cache !== current) return;
+      cache.flushing = true;
       const dirty = [...cache.dirty];
       cache.dirty.clear();
       try {
         if (dirty.length) {
-          const payload = Object.fromEntries(dirty.map((key) => [key, [...cache.buckets.get(key).values()].map((entry) => entry.record)]));
+          const payload = Object.fromEntries(dirty.map((key) => [key, [...cache.buckets.get(key).values()].map((entry) => entry.record.slice())]));
           await chrome.storage.local.set(payload);
         }
         if (cache.legacy) {
           await chrome.storage.local.remove(LEGACY_KEY);
           cache.legacy = false;
         }
+        cache.retryDelay = 0;
       } catch (error) {
         dirty.forEach((key) => cache.dirty.add(key));
+        cache.retryDelay = Math.min(MAX_RETRY_DELAY, cache.retryDelay * 2 || SAVE_DELAY);
         console.warn('[LF-BG] 缓存暂未写入');
+      } finally {
+        cache.flushing = false;
+        scheduleSave(cache);
       }
     });
   }
 
   function scheduleSave(cache) {
-    if (cache === current && !timer && (cache.legacy || cache.dirty.size)) timer = setTimeout(flush, 1000);
+    if (cache === current && !cache.flushing && cache.timer === undefined && (cache.legacy || cache.dirty.size)) {
+      cache.timer = setTimeout(() => flush(cache), cache.retryDelay || SAVE_DELAY);
+    }
   }
 
   class TranslationCache {
@@ -53,6 +66,9 @@
       this.bytes = 0;
       this.access = 0;
       this.legacy = false;
+      this.retryDelay = 0;
+      this.timer = undefined;
+      this.flushing = false;
     }
 
     get size() { return this.entries.size; }
@@ -63,6 +79,8 @@
       this.entries.delete(key);
       this.entries.set(key, entry);
       entry.record[2] = ++this.access;
+      this.dirty.add(entry.bucket);
+      scheduleSave(this);
       return entry.record[1];
     }
 
@@ -132,10 +150,9 @@
   }
 
   function clear() {
+    if (current) cancelSave(current);
     current = undefined;
     loading = undefined;
-    clearTimeout(timer);
-    timer = undefined;
     return queueWrite(() => chrome.storage.local.remove([LEGACY_KEY, ...KEYS]));
   }
 

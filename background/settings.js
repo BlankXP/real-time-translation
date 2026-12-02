@@ -5,9 +5,48 @@
   const SETTINGS_KEY = 'settings';
   const COMMIT_KEY = 'lf:settingsCommit';
   const SECRET_KEY = 'lf:secrets';
-  const privateStorage = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
-    .then(() => true, () => false);
+  const SECRET_DB = 'lf:private';
+  const privateStorage = openSecretStorage().catch(() => null);
   let settingsQueue = Promise.resolve();
+
+  async function openSecretStorage() {
+    const local = chrome.storage.local;
+    const readLocal = async () => (await local.get(SECRET_KEY))[SECRET_KEY];
+    const removeLocal = () => local.remove(SECRET_KEY);
+    if (typeof local.setAccessLevel === 'function') {
+      await local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+      const databases = typeof indexedDB === 'undefined' ? [] : await indexedDB.databases();
+      if (!databases.some(({ name }) => name === SECRET_DB)) {
+        return { read: readLocal, write: (value) => local.set({ [SECRET_KEY]: value }), remove: removeLocal };
+      }
+    }
+
+    // Chrome 116 的 storage.local 无法限制内容脚本访问。扩展源的 IndexedDB
+    // 可跨 Worker 和浏览器重启保存密钥，升级浏览器后仍沿用同一份记录。
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open(SECRET_DB, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('secrets');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const transact = (mode, operation) => new Promise((resolve, reject) => {
+      const transaction = db.transaction('secrets', mode);
+      const request = operation(transaction.objectStore('secrets'));
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = () => reject(transaction.error);
+    });
+    const storage = {
+      read: () => transact('readonly', (store) => store.get(SECRET_KEY)),
+      write: (value) => transact('readwrite', (store) => store.put(value, SECRET_KEY)),
+      remove: () => transact('readwrite', (store) => store.delete(SECRET_KEY))
+    };
+    const old = await readLocal();
+    if (old !== undefined) {
+      if (await storage.read() === undefined) await storage.write(old);
+      await removeLocal();
+    }
+    return storage;
+  }
 
   function withSettings(task) {
     const operation = settingsQueue.then(task);
@@ -38,7 +77,7 @@
   async function commitSettings(snapshot, pub, secrets) {
     const publicChanged = !sameSetting(pub, snapshot.storedPublic);
     const secretsChanged = !sameSetting(secrets, snapshot.secrets);
-    const storeLocal = (value) => chrome.storage.local.set({ [SECRET_KEY]: value });
+    const storeLocal = snapshot.secretStorage.write;
     if (publicChanged) {
       const bytes = new TextEncoder().encode(SETTINGS_KEY + JSON.stringify(pub)).length;
       if (bytes > (chrome.storage.sync.QUOTA_BYTES_PER_ITEM || 8192)) {
@@ -59,7 +98,7 @@
       await chrome.storage.sync.set({ [SETTINGS_KEY]: pub, [COMMIT_KEY]: revision });
     } catch (error) {
       try {
-        if (snapshot.storedLocal === undefined) await chrome.storage.local.remove(SECRET_KEY);
+        if (snapshot.storedLocal === undefined) await snapshot.secretStorage.remove();
         else await storeLocal(snapshot.storedLocal);
       } catch (rollbackError) {
         console.warn('[LF-BG] 设置回滚待恢复', rollbackError);
@@ -72,15 +111,15 @@
   }
 
   async function readSettings() {
-    if (!await privateStorage) throw new Error('无法保护扩展的本地存储，请重新加载扩展');
-    const [sync, local] = await Promise.all([
-      chrome.storage.sync.get([SETTINGS_KEY, COMMIT_KEY]), chrome.storage.local.get(SECRET_KEY)
+    const secretStorage = await privateStorage;
+    if (!secretStorage) throw new Error('无法保护扩展的本地存储，请重新加载扩展');
+    const [sync, storedLocal] = await Promise.all([
+      chrome.storage.sync.get([SETTINGS_KEY, COMMIT_KEY]), secretStorage.read()
     ]);
     const storedPublic = sync[SETTINGS_KEY];
-    const storedLocal = local[SECRET_KEY];
     const pending = storedLocal && storedLocal.pending;
     const finished = pending && pending.revision && pending.revision === sync[COMMIT_KEY];
-    const snapshot = { storedPublic, storedLocal, pending,
+    const snapshot = { storedPublic, storedLocal, secretStorage, pending,
       secrets: LF_MERGE_SECRETS(finished ? pending.secrets : storedLocal) };
     const full = LF_MIGRATE_SETTINGS(LF_MERGE(LF_DEFAULTS, storedPublic || {}));
     const split = LF_SPLIT_SECRETS(full);
