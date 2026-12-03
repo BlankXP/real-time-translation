@@ -74,6 +74,46 @@ test('预先校验同步配额，超限时不暂存新密钥', async () => {
   assert.equal(ctx.flags.localSetCalls, 0);
 });
 
+test('设置快照合并缓存命中的读取，并在同步或本机凭据变化后刷新', async () => {
+  const ctx = seed();
+  const { sync, local, onChanged } = ctx.sandbox.chrome.storage;
+  let reads = 0;
+  const getSync = sync.get;
+  sync.get = async (keys) => { reads++; return getSync(keys); };
+  await Promise.all(Array.from({ length: 8 }, () => settings(ctx)));
+  assert.equal(reads, 1);
+  await sync.set({ settings: { ...ctx.sync.settings, targetLang: 'ja' } });
+  onChanged.emit({ settings: { newValue: ctx.sync.settings } }, 'sync');
+  assert.equal((await settings(ctx)).targetLang, 'ja');
+  await local.set({ 'lf:secrets': { providers: { p1: { ...credential, key: 'updated' } } } });
+  onChanged.emit({ 'lf:secrets': {} }, 'local');
+  assert.equal((await settings(ctx)).providers[0].apiKey, 'updated');
+  assert.equal(reads, 3);
+});
+
+test('后台拒绝保存零个启用引擎，也拒绝把 URL 凭据写入同步设置', async () => {
+  const ctx = seed();
+  const baseline = await settings(ctx);
+  const draft = structuredClone(baseline);
+  draft.providers[0].enabled = false;
+  assert.match((await save(ctx, baseline, draft)).error, /至少需要保留一个启用/);
+  draft.providers[0].enabled = true;
+  draft.providers[0].baseUrl = 'https://first.example.test/v1?token=private-marker';
+  assert.match((await save(ctx, baseline, draft)).error, /接口地址不能包含/);
+  assert.deepEqual(ctx.sync.settings.providers, [provider]);
+});
+
+test('旧同步配置中的 URL 查询参数会从公开设置及同步存储清除', async () => {
+  const ctx = seed();
+  ctx.sync.settings.providers[0].baseUrl += '?token=private-marker';
+  ctx.sync.settings.voice = { openai: { baseUrl: 'https://user:pass@asr.example.test/v1' } };
+  const publicSettings = await ctx.send({ type: 'lf:getSettings' }, page);
+  assert.ok(publicSettings.ok);
+  assert.equal(publicSettings.settings.providers[0].baseUrl, provider.baseUrl);
+  assert.equal(publicSettings.settings.voice.openai.baseUrl, 'https://asr.example.test/v1');
+  assert.doesNotMatch(JSON.stringify(ctx.sync.settings), /private-marker|user:pass/);
+});
+
 test('同时保存的独立字段和站点规则不会相互覆盖', async () => {
   const ctx = seed();
   const baseline = await settings(ctx);
@@ -131,7 +171,8 @@ test('黑名单拒绝来自站点的翻译和直播，即使请求自带另一�
     return page.tab;
   };
   assert.match((await ctx.send({ type: 'lf:translate', texts: ['text'] }, page)).error, /禁用/);
-  assert.match((await ctx.send({ type: 'lf:startLive', tabId: 2 }, page)).error, /禁用/);
+  assert.match((await ctx.send({ type: 'lf:startLive', tabId: 2 }, page)).error, /来源不受信任/);
+  assert.match((await ctx.send({ type: 'lf:startLive', tabId: 1 }, { url: 'chrome-extension://test/popup/popup.html' })).error, /禁用/);
   assert.equal(ctx.calls.length, 0);
 });
 

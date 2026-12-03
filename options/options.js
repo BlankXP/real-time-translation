@@ -178,12 +178,13 @@
         } else if (act === 'edit') {
           openDialog(p);
         } else if (act === 'del') {
-          if (S.providers.length <= 1) return toast('至少需要保留一个引擎', 'err');
+          if (!S.providers.some((other) => other.id !== id && other.enabled !== false)) {
+            return toast('至少需要保留一个启用的引擎', 'err');
+          }
           if (!confirm('确定删除引擎「' + p.name + '」吗？')) return;
           S.providers = S.providers.filter((x) => x.id !== id);
           if (S.activeProviderId === id) {
-            const first = S.providers.find((x) => x.enabled !== false) || S.providers[0];
-            S.activeProviderId = first.id;
+            S.activeProviderId = LF_ACTIVE_PROVIDER(S).id;
           }
           const saved = await save();
           renderProviders();
@@ -339,7 +340,7 @@
         baseUrl,
         model,
         apiKey: $('f-apikey').value.trim(),
-        temperature: parseFloat($('f-temp').value) || 0.1,
+        temperature: LF_NORMALIZE_NUMBER('provider.temperature', $('f-temp').value, 0.1),
         promptTemplate: $('f-prompt').value.trim()
       };
     } else if (dlgType === 'deepl') {
@@ -577,12 +578,12 @@
     $('opt-concurrency')._t = setTimeout(save, 300);
   });
   $('opt-minlen').addEventListener('change', async () => {
-    S.advanced.minTextLength = Math.max(1, parseInt($('opt-minlen').value, 10) || 2);
+    S.advanced.minTextLength = LF_NORMALIZE_NUMBER('advanced.minTextLength', $('opt-minlen').value);
     $('opt-minlen').value = S.advanced.minTextLength;
     await save();
   });
   $('opt-maxunits').addEventListener('change', async () => {
-    S.advanced.maxUnits = Math.max(50, parseInt($('opt-maxunits').value, 10) || 600);
+    S.advanced.maxUnits = LF_NORMALIZE_NUMBER('advanced.maxUnits', $('opt-maxunits').value);
     $('opt-maxunits').value = S.advanced.maxUnits;
     await save();
   });

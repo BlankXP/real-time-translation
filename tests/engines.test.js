@@ -321,3 +321,16 @@ test('DeepL：返回条数与输入不一致时报错，而不是回退原文', 
     );
   });
 });
+
+test('DeepL 分别发送源语言编码和对应的简繁中文目标编码', async () => {
+  const ctx = bootBackground({ fetch: async () => ({ ok: true,
+    text: async () => JSON.stringify({ translations: [{ text: '译文' }] }) }) });
+  const translate = ctx.sandbox.LF_ENGINES.callEngine;
+  const provider = { type: 'deepl', apiKey: 'test' };
+  await translate(provider, ['test'], 'en', 'zh-TW');
+  await translate(provider, ['test'], 'pt', 'zh-CN');
+  assert.deepStrictEqual(ctx.calls.map((call) => {
+    const request = JSON.parse(call.opts.body);
+    return [request.source_lang, request.target_lang];
+  }), [['EN', 'ZH-HANT'], ['PT', 'ZH-HANS']]);
+});

@@ -12,6 +12,7 @@ const settle = async () => { await new Promise(setImmediate); await new Promise(
 function bootPage(settings, texts = ['Original text']) {
   const marks = [];
   const requests = [];
+  const cancellations = [];
   const timers = new Map();
   const nodes = new Map();
   const documentEvents = new Map();
@@ -65,8 +66,14 @@ function bootPage(settings, texts = ['Original text']) {
     requestAnimationFrame: setImmediate,
     cancelAnimationFrame: clearImmediate,
     LF_UI_CSS: '',
-    LF_DOM: { esc: String, send: (msg) => msg.type === 'lf:getSettings' ? Promise.resolve({ ok: true, settings })
-      : new Promise((resolve) => { requests.push({ msg, resolve }); }) },
+    LF_DOM: { esc: String, send: (msg) => {
+      if (msg.type === 'lf:getSettings') return Promise.resolve({ ok: true, settings });
+      if (msg.type === 'lf:cancelPageTranslation') {
+        cancellations.push(msg.jobId);
+        return Promise.resolve({ ok: true });
+      }
+      return new Promise((resolve) => { requests.push({ msg, resolve }); });
+    } },
     LF_SCAN: { MAX_BLOCK_CHARS: 3000, getUnits: () => blocks, textOf: (node) => node.text,
       isUsableBlock: (node) => !!node.text, isTranslatableBlock: () => true, isSkipped: () => false,
       findBlockAncestor: (node) => node },
@@ -83,7 +90,7 @@ function bootPage(settings, texts = ['Original text']) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, file), 'utf8'), sandbox, { filename: file });
   }
   return {
-    marks, requests, block: blocks[0], blocks, mounted: () => mounted, node, copied, syncWrites, markup: () => root.innerHTML,
+    marks, requests, cancellations, block: blocks[0], blocks, mounted: () => mounted, node, copied, syncWrites, markup: () => root.innerHTML,
     send: (msg) => new Promise((resolve) => onMessage(msg, {}, resolve)),
     change: (oldValue, newValue) => onSettings({ settings: { oldValue, newValue } }, 'sync'),
     select(text) {
@@ -91,7 +98,7 @@ function bootPage(settings, texts = ['Original text']) {
       selection = { rangeCount: 1, anchorNode: anchor, focusNode: anchor, anchorOffset: 0, focusOffset: text.length,
         toString: () => text, getRangeAt: () => ({ getBoundingClientRect: () => ({ left: 20, top: 80, width: 40, height: 20 }) }) };
       documentEvents.get('selectionchange')();
-      documentEvents.get('mouseup')({ composedPath: () => [] });
+      documentEvents.get('mouseup')({ isTrusted: true, composedPath: () => [] });
       this.runTimer(0);
     },
     mutate(node, text) {
@@ -113,6 +120,7 @@ test('还原后迟到的翻译不会写入 DOM 或关闭新任务的进度', asy
   const toggle = (value) => page.send({ type: 'lf:toggle', value });
   await toggle(true);
   await toggle(false);
+  assert.deepEqual(page.cancellations, [page.requests[0].msg.jobId]);
   assert.equal((await page.send({ type: 'lf:status' })).on, false);
   await toggle(true);
 
@@ -172,13 +180,13 @@ test('划词结果重新定位后仍可见，并复制当前译文', async () =>
   const page = bootPage({});
   await settle();
   page.select('Selected text');
-  const action = page.node('sb-translate').events.get('click')();
+  const action = page.node('sb-translate').events.get('click')({ isTrusted: true });
   page.requests[0].resolve({ ok: true, results: ['译文'] });
   await action;
   assert.equal(page.node('sb-result').textContent, '译文');
   assert.equal(page.node('sb-result').classList.contains('hidden'), false);
   assert.equal(page.node('sb-copy').textContent, '复制译文');
-  await page.node('sb-copy').events.get('click')();
+  await page.node('sb-copy').events.get('click')({ isTrusted: true });
   assert.deepEqual(page.copied, ['译文']);
 });
 
@@ -187,9 +195,9 @@ test('选区变化和主动关闭都不会被旧划词请求重新覆盖', async
   await settle();
   page.select('First selection');
   const translate = page.node('sb-translate').events.get('click');
-  const first = translate();
+  const first = translate({ isTrusted: true });
   page.select('Second selection');
-  const second = translate();
+  const second = translate({ isTrusted: true });
   page.requests[0].resolve({ ok: true, results: ['Stale'] });
   await first;
   assert.equal(page.node('sb-result').textContent, '');
@@ -217,6 +225,57 @@ test('滚动视口内的译文先请求，先返回的批次无需等最慢批�
   assert.equal(page.marks.at(-1), 'Last');
 });
 
+test('切换整页翻译引擎时取消旧任务并重译', async () => {
+  const page = bootPage({ activeProviderId: 'bing-free' });
+  await settle();
+  await page.send({ type: 'lf:toggle', value: true });
+  page.change({ activeProviderId: 'bing-free' }, { activeProviderId: 'google-free' });
+  assert.deepEqual(page.cancellations, [page.requests[0].msg.jobId]);
+  assert.notEqual(page.requests[1].msg.jobId, page.requests[0].msg.jobId);
+  page.requests[0].resolve({ ok: true, results: ['Old'] });
+  page.requests[1].resolve({ ok: true, results: ['Current'] });
+  await settle();
+  assert.deepEqual(page.marks, ['Current']);
+});
+
+test('增量块超过单轮上限时会留到下一轮', async () => {
+  const initial = Array.from({ length: 60 }, (_, i) => 'Original ' + i);
+  const page = bootPage({ advanced: { maxUnits: 50 } }, initial);
+  let resolved = 0;
+  const finish = async () => {
+    while (resolved < page.requests.length) {
+      for (const { msg, resolve } of page.requests.slice(resolved)) {
+        resolved++;
+        resolve({ ok: true, results: msg.texts.map((text) => 'Translated ' + text) });
+      }
+      await settle();
+    }
+  };
+  await settle();
+  await page.send({ type: 'lf:toggle', value: true });
+  await finish();
+  page.blocks.forEach((block, i) => page.mutate(block, 'Changed ' + i));
+  page.runTimer(800);
+  await finish();
+  page.runTimer(800);
+  await finish();
+  assert.equal(page.marks.filter((text) => text.startsWith('Translated Changed')).length, 60);
+});
+
+test('长选区复制保留完整原文，译文请求仍有长度上限', async () => {
+  const page = bootPage({});
+  const source = 'Long selection '.repeat(150);
+  await settle();
+  page.select(source);
+  await page.node('sb-copy').events.get('click')({ isTrusted: true });
+  assert.deepEqual(page.copied, [source]);
+  const translation = page.node('sb-translate').events.get('click')({ isTrusted: true });
+  assert.equal(page.requests[0].msg.texts[0].length, 1500);
+  page.requests[0].resolve({ ok: true, results: ['译文'] });
+  await translation;
+  assert.match(page.node('sb-result').textContent, /已翻译前 1500 个字符/);
+});
+
 test('已翻译块可随原文更新，失败块可在后续页面变更时重试', async () => {
   const page = bootPage({});
   await settle();
@@ -242,22 +301,22 @@ test('悬浮球使用原生按钮，键盘激活、拖动和关闭各自保持�
   assert.match(page.markup(), /<button type="button" id="lf-ball"[^>]*aria-controls="lf-panel"[^>]*aria-expanded="false"/);
   const ball = page.node('lf-ball');
   const panel = page.node('lf-panel');
-  ball.events.get('click')({ detail: 0 });
+  ball.events.get('click')({ detail: 0, isTrusted: true });
   assert.equal(ball.attributes['aria-expanded'], 'true');
   panel.events.get('keydown')({ key: 'Escape', stopPropagation() {} });
   assert.equal(ball.attributes['aria-expanded'], 'false');
   assert.equal(ball.focused, true);
 
-  const start = { pointerId: 1, button: 0, clientX: 20, clientY: 20 };
+  const start = { pointerId: 1, button: 0, clientX: 20, clientY: 20, isTrusted: true };
   ball.events.get('pointerdown')(start);
   ball.events.get('pointermove')({ ...start, clientX: 40 });
   ball.events.get('pointerup')(start);
-  ball.events.get('click')({ detail: 1 });
+  ball.events.get('click')({ detail: 1, isTrusted: true });
   await settle();
   assert.equal(ball.attributes['aria-expanded'], 'false');
   assert.equal(page.syncWrites[0]['lf:ball'].pos.x, 30);
   ball.events.get('pointerdown')(start);
   ball.events.get('pointerup')(start);
-  ball.events.get('click')({ detail: 1 });
+  ball.events.get('click')({ detail: 1, isTrusted: true });
   assert.equal(ball.attributes['aria-expanded'], 'true');
 });

@@ -245,8 +245,29 @@
     'advanced.maxUnits': [50, 3000],
     'voice.playbackDelayMs': [0, 30000],
     'voice.videoDelayTrimMs': [-3000, 3000],
-    'style.fontSize': [60, 200]
+    'style.fontSize': [60, 200],
+    'provider.temperature': [0, 2]
   };
+
+  function normalizeNumber(path, raw, fallback = pickPath(DEFAULTS, path)) {
+    const [min, max] = NUM_LIMITS[path];
+    const number = typeof raw === 'number' ? raw : parseFloat(raw);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(max, Math.max(min, path === 'provider.temperature' ? number : Math.round(number)));
+  }
+
+  function activeProvider(settings) {
+    if (!Array.isArray(settings?.providers)) return undefined;
+    const enabled = settings.providers.filter((provider) => provider && provider.enabled !== false);
+    return enabled.find((provider) => provider.id === settings.activeProviderId) || enabled[0];
+  }
+
+  function translationProfile(settings) {
+    if (!settings) return '';
+    const provider = activeProvider(settings) || {};
+    return JSON.stringify([settings.sourceLang, settings.targetLang, provider.id, provider.type,
+      provider.baseUrl, provider.model, provider.plan, provider.temperature, provider.promptTemplate]);
+  }
 
   function pickPath(obj, path) {
     return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
@@ -288,12 +309,9 @@
     if (S.voice && typeof S.voice === 'object') S.voice = lfMigrateVoice(S.voice) || deepClone(DEFAULTS.voice);
 
     // ---- 数值：clamp ----
-    Object.keys(NUM_LIMITS).forEach((path) => {
-      const lo = NUM_LIMITS[path][0];
-      const hi = NUM_LIMITS[path][1];
+    Object.keys(NUM_LIMITS).filter((path) => path !== 'provider.temperature').forEach((path) => {
       const raw = pickPath(S, path);
-      const n = typeof raw === 'number' ? raw : parseFloat(raw);
-      const v = Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : pickPath(DEFAULTS, path);
+      const v = normalizeNumber(path, raw);
       if (v === raw) return;
       const parts = path.split('.');
       let obj = S;
@@ -338,10 +356,7 @@
       if (p.apiKey != null) q.apiKey = String(p.apiKey).slice(0, 500);
       if (p.plan != null) q.plan = p.plan === 'pro' ? 'pro' : 'free';
       if (p.promptTemplate != null) q.promptTemplate = String(p.promptTemplate).slice(0, 2000);
-      if (p.temperature != null) {
-        const t = parseFloat(p.temperature);
-        q.temperature = Number.isFinite(t) ? Math.min(2, Math.max(0, t)) : 0.1;
-      }
+      if (p.temperature != null) q.temperature = normalizeNumber('provider.temperature', p.temperature, 0.1);
       if (p.builtin) q.builtin = true;
       provs.push(q);
     });
@@ -351,8 +366,12 @@
     }
     S.providers = provs;
 
-    if (!provs.some((p) => p.id === S.activeProviderId)) {
-      const first = provs.filter((p) => p.enabled !== false)[0] || provs[0];
+    if (!activeProvider(S)) {
+      provs[0].enabled = true;
+      fixes.push('providers：已启用第一个引擎');
+    }
+    if (!provs.some((p) => p.id === S.activeProviderId && p.enabled !== false)) {
+      const first = activeProvider(S);
       fixes.push('activeProviderId：' + JSON.stringify(S.activeProviderId) + ' → ' + first.id);
       S.activeProviderId = first.id;
     }
@@ -419,6 +438,11 @@
     S.autoTranslate = !!S.autoTranslate;
     S.selectionToolbar = S.selectionToolbar !== false;
 
+    const split = lfSplitSecrets(S);
+    if (split.hadSensitiveUrl) {
+      fixes.push('已移除接口地址中的用户信息、查询参数或片段，请核对接口地址与 API Key');
+      return { settings: lfApplySecrets(split.pub, split.secrets), fixes };
+    }
     return { settings: S, fixes };
   }
 
@@ -453,6 +477,7 @@
     const pub = lfMigrateSettings(deepClone(settings || {}));
     const secrets = { providers: Object.create(null), voice: {} };
     let hadKeys = false;
+    let hadSensitiveUrl = false;
     const split = (config, scope, entries, id) => {
       if (config.apiKey) {
         hadKeys = true;
@@ -466,15 +491,25 @@
       pub.providers.forEach((p) => {
         if (!p || typeof p !== 'object') return;
         split(p, secretScope(p), secrets.providers, p.id);
+        scrubEndpoint(p);
       });
     }
     const v = pub.voice;
     if (v && typeof v === 'object') {
       for (const engine of ['bailian', 'openai']) {
-        if (v[engine] && typeof v[engine] === 'object') split(v[engine], voiceSecretScope(v, engine), secrets.voice, engine);
+        if (!v[engine] || typeof v[engine] !== 'object') continue;
+        split(v[engine], voiceSecretScope(v, engine), secrets.voice, engine);
+        scrubEndpoint(v[engine]);
       }
     }
-    return { pub, secrets, hadKeys };
+    return { pub, secrets, hadKeys, hadSensitiveUrl };
+
+    function scrubEndpoint(config) {
+      const checked = lfValidateEndpoint(config.baseUrl);
+      if (!checked.cleanUrl) return;
+      hadSensitiveUrl = true;
+      config.baseUrl = checked.cleanUrl;
+    }
   }
 
   /** 把密钥合并回设置（返回新对象，不修改入参） */
@@ -556,6 +591,10 @@
     let u;
     try { u = new URL(trimmed); } catch (e) { return { ok: false, error: '接口地址格式不正确，需以 http(s):// 开头' }; }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, error: '接口地址只支持 http / https' };
+    if (u.username || u.password || u.href.includes('?') || u.href.includes('#')) {
+      u.username = u.password = u.search = u.hash = '';
+      return { ok: false, cleanUrl: lfTrimUrl(u.href), error: '接口地址不能包含用户名、密码、查询参数或片段，请将密钥填写到 API Key 字段' };
+    }
     const host = u.hostname.toLowerCase();
     const local = host === 'localhost' || /\.localhost$/.test(host)  // RFC 6761：始终指向本机
       || lfIsPrivateIPv4(host) || lfIsPrivateIPv6(host)
@@ -585,4 +624,7 @@
   g.LF_NORMALIZE_HOST = normalizeHost;
   g.LF_IS_BLOCKED_SITE = isBlockedSite;
   g.LF_VALIDATE_ENDPOINT = lfValidateEndpoint;
+  g.LF_NORMALIZE_NUMBER = normalizeNumber;
+  g.LF_ACTIVE_PROVIDER = activeProvider;
+  g.LF_TRANSLATION_PROFILE = translationProfile;
 })(globalThis);

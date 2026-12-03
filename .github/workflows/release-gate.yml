@@ -54,6 +54,15 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
           "CHROME_PATH=$(Join-Path $env:RUNNER_TEMP 'chrome-win64/chrome.exe')" >> $env:GITHUB_ENV
           "CHROME_EXPECTED_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Package and unpack the extension
+        shell: pwsh
+        run: |
+          npm run package:extension
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (Get-Content manifest.json -Raw | ConvertFrom-Json).version
+          $extension = Join-Path $env:RUNNER_TEMP 'bpflow-extension'
+          Expand-Archive -LiteralPath "dist/bpflow-extension-v$version.zip" -DestinationPath $extension
+          "CHROME_EXTENSION_PATH=$extension" >> $env:GITHUB_ENV
       - run: npm run test:chrome
 
   release-gate:

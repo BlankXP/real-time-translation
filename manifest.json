@@ -27,7 +27,7 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*", "file:///*"],
-      "js": ["shared/langs.js", "shared/defaults.js", "shared/dom-utils.js", "content/scan.js", "content/marks.js", "content/ui-css.js", "content/ui-view.js", "content/content.js", "content/video.js"],
+      "js": ["shared/langs.js", "shared/defaults.js", "shared/dom-utils.js", "content/scan.js", "content/marks.js", "content/ui-css.js", "content/ui-view.js", "content/content.js", "content/video-sync.js", "content/video.js"],
       "css": ["content/content.css"],
       "run_at": "document_idle",
       "all_frames": false

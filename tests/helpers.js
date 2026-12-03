@@ -112,7 +112,7 @@ function bootBackground(seed) {
   const sandbox = {
     console,
     setTimeout, clearTimeout, setInterval, clearInterval,
-    URL, AbortController, TextEncoder, TextDecoder, crypto: webcrypto,
+    URL, AbortController, TextEncoder, TextDecoder, structuredClone, crypto: webcrypto,
     fetch: async (url, opts) => {
       calls.push({ url, opts: opts || {} });
       fetchStats.inflight++;

@@ -63,19 +63,22 @@
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync' || !changes.settings) return;
-    const oldS = changes.settings.oldValue || {};
-    const newS = changes.settings.newValue || {};
-    state.settings = LF_MERGE(LF_DEFAULTS, newS);
+    const oldS = state.settings;
+    const newS = LF_MERGE(LF_DEFAULTS, changes.settings.newValue || {});
+    state.settings = newS;
     updateSiteAvailability();
     if (!siteActive) return;
     syncPanelFromSettings();
 
-    const langChanged = oldS.targetLang !== newS.targetLang || oldS.sourceLang !== newS.sourceLang;
-    const modeChanged = oldS.displayMode !== newS.displayMode;
-    const styleChanged = JSON.stringify(oldS.style || {}) !== JSON.stringify(newS.style || {});
+    const profileChanged = LF_TRANSLATION_PROFILE(oldS) !== LF_TRANSLATION_PROFILE(newS);
+    const modeChanged = oldS?.displayMode !== newS.displayMode;
+    const styleChanged = JSON.stringify(oldS?.style) !== JSON.stringify(newS.style);
     if (styleChanged) reapplyStyles();
-    if (langChanged || newS.selectionToolbar === false) hideSelBar();
-    if (state.on && (langChanged || modeChanged)) retranslate();
+    if (profileChanged || newS.selectionToolbar === false) {
+      hideSelBar();
+      hideTooltip();
+    }
+    if (state.on && (profileChanged || modeChanged)) retranslate();
   });
 
   function siteRule(settings) {
@@ -122,11 +125,13 @@
   }
 
   function restore() {
+    if (state.translating) send({ type: 'lf:cancelPageTranslation', jobId: state.token });
     state.token++;
     state.on = false;
     state.translating = false;
     dirty.clear();
     clearTimeout(moTimer);
+    moTimer = null;
     LF_MARKS.restoreAll(document);
     hideProgress(0);
     hideTooltip();
@@ -157,7 +162,7 @@
 
     const isCurrent = () => state.token === myToken && state.on && siteActive;
     try {
-      await runPageTranslation(silent, presetBlocks, state.settings, isCurrent);
+      await runPageTranslation(silent, presetBlocks, state.settings, myToken, isCurrent);
     } catch (error) {
       if (isCurrent()) {
         showPanelError(error.message || '翻译失败');
@@ -174,17 +179,15 @@
     }
   }
 
-  async function runPageTranslation(silent, presetBlocks, settings, isCurrent) {
-    // 夹住范围：导入的脏值（0 / 负数）会让 slice(0, maxUnits) 行为异常（0 块 / 丢掉最后一块）
-    const rawUnits = Number((settings.advanced && settings.advanced.maxUnits) || 600);
-    const maxUnits = Number.isFinite(rawUnits) ? Math.max(50, Math.min(3000, Math.round(rawUnits))) : 600;
+  async function runPageTranslation(silent, presetBlocks, settings, jobId, isCurrent) {
+    const maxUnits = LF_NORMALIZE_NUMBER('advanced.maxUnits', settings.advanced?.maxUnits);
     const minLen = Math.max(1, (settings.advanced && settings.advanced.minTextLength) != null
       ? settings.advanced.minTextLength : 2);
 
     let list;
     let limited = false;
     if (presetBlocks) {
-      list = presetBlocks.slice(0, maxUnits);
+      list = presetBlocks;
     } else {
       const scanned = LF_SCAN.getUnits({ minLen, limit: maxUnits + 1 }).filter((b) => !b.dataset.lfDone);
       limited = scanned.length > maxUnits;
@@ -218,6 +221,7 @@
     let anyOk = false;
     let lastError = null;
     let renderFailed = false;
+    let failed = 0;
     const chunks = chunk(uniqueTexts, 16);
     const rawConc = Number(settings.advanced && settings.advanced.concurrency);
     const conc = Number.isFinite(rawConc) ? Math.max(1, Math.round(rawConc)) : 4;
@@ -250,7 +254,7 @@
         if (bi >= chunks.length) return;
         if (!isCurrent()) return;
         const c = chunks[bi];
-        const r = await send({ type: 'lf:translate', texts: c, lanes: LANES, lane: laneIdx });
+        const r = await send({ type: 'lf:translate', texts: c, lanes: LANES, lane: laneIdx, jobId });
         if (!isCurrent()) return;
         if (r && r.ok && Array.isArray(r.results)) {
           anyOk = true;
@@ -259,6 +263,7 @@
         }
         c.forEach((text, i) => {
           const translated = r?.ok ? r.results?.[i] ?? null : null;
+          if (translated == null) failed++;
           for (const entry of byText.get(text)) pending.push({ ...entry, translated });
         });
         rendering ||= renderPending();
@@ -278,6 +283,8 @@
     } else if (!anyOk && lastError) {
       showPanelError(lastError);
       if (!silent) toast('翻译失败：' + lastError);
+    } else if (failed) {
+      showPanelError(failed + ' 段翻译失败，可点击「重新翻译」重试');
     } else if (limited) {
       showPanelError('页面内容较多，已翻译前 ' + maxUnits + ' 个文本块');
     } else if (done > 0) {
@@ -333,7 +340,9 @@
     if (version !== selectionVersion) return;
     const current = window.getSelection();
     if (!matchesSelection(current, selection) || String(current).trim() !== text) { hideTooltip(); return; }
-    if (r && r.ok && r.results && r.results[0] != null) showTooltipAt(r.results[0], rect, 10000);
+    if (r && r.ok && r.results && r.results[0] != null) {
+      showTooltipAt(r.results[0] + (text.length > 1500 ? '\n（已翻译前 1500 个字符）' : ''), rect, 10000);
+    }
     else showTooltipAt('⚠ ' + ((r && r.error) || '翻译失败'), rect, 5000);
   }
 
@@ -455,14 +464,14 @@
     let drag = null;
     let suppressClick = false;
     ui.ball.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || drag) return;
+      if (!e.isTrusted || e.button !== 0 || drag) return;
       suppressClick = false;
       const rect = ui.ball.getBoundingClientRect();
       drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: rect.left, oy: rect.top, moved: false };
       try { ui.ball.setPointerCapture(e.pointerId); } catch (err) { /* noop */ }
     });
     ui.ball.addEventListener('pointermove', (e) => {
-      if (!drag || e.pointerId !== drag.id) return;
+      if (!e.isTrusted || !drag || e.pointerId !== drag.id) return;
       const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
       if (!drag.moved && Math.hypot(dx, dy) < 5) return;
       drag.moved = true;
@@ -470,12 +479,12 @@
       setBallPos({ x: drag.ox + dx, y: drag.oy + dy });
     });
     const clearDrag = (e) => {
-      if (!drag || e.pointerId !== drag.id) return;
+      if (!e.isTrusted || !drag || e.pointerId !== drag.id) return;
       drag = null;
       ui.ball.classList.remove('dragging');
     };
     ui.ball.addEventListener('pointerup', (e) => {
-      if (!drag || e.pointerId !== drag.id) return;
+      if (!e.isTrusted || !drag || e.pointerId !== drag.id) return;
       suppressClick = drag.moved;
       clearDrag(e);
       if (suppressClick) chrome.storage.sync.get('lf:ball').then((o) => {
@@ -487,6 +496,7 @@
     ui.ball.addEventListener('pointercancel', clearDrag);
     ui.ball.addEventListener('lostpointercapture', clearDrag);
     ui.ball.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
       if (e.detail > 0 && suppressClick) {
         suppressClick = false;
         return;
@@ -508,48 +518,37 @@
         closePanel();
       }
     });
-    ui.btnOptions.addEventListener('click', () => { send({ type: 'lf:openOptions' }); });
-    ui.btnGo.addEventListener('click', () => {
-      if (state.translating) return;
+    ui.btnOptions.addEventListener('click', (event) => {
+      if (siteActive && event.isTrusted) send({ type: 'lf:openOptions' });
+    });
+    ui.btnGo.addEventListener('click', (event) => {
+      if (!event.isTrusted || state.translating) return;
       if (state.on) retranslate();
       else translatePage();
     });
-    ui.btnRestore.addEventListener('click', () => restore());
-    ui.btnLive.addEventListener('click', async () => {
+    ui.btnRestore.addEventListener('click', (event) => { if (event.isTrusted) restore(); });
+    ui.btnLive.addEventListener('click', async (event) => {
+      if (!event.isTrusted || !siteActive) return;
       if (state.live) {
         ui.btnLive.disabled = true;
-        await send({ type: 'lf:stopLive' });
+        const result = await send({ type: 'lf:stopLive' });
+        if (!result?.ok) showPanelError(result?.error || '无法确认直播已停止，请重试');
         ui.btnLive.disabled = false;
         updateLiveBtn();
         return;
       }
-      ui.btnLive.disabled = true;
-      ui.btnLive.textContent = '启动中…';
-      const r = await send({ type: 'lf:startLive' });
-      ui.btnLive.disabled = false;
-      if (r && r.ok) {
-        hidePanelError();
-      } else if (r && r.code === 'needInvocation') {
-        // 内容脚本里的点击不构成「唤起扩展」，tabCapture 会拒绝——给出可执行的替代入口，
-        // 而不是把浏览器的英文安全报错原样丢给用户
-        showPanelError('浏览器安全要求：需先唤起扩展才能捕获页面声音。请点工具栏的 BPFlow 图标 → 开始，或按 Alt+Shift+L / 右键菜单启动');
-        toast('请从工具栏图标 / 右键菜单 / Alt+Shift+L 启动直播字幕');
-      } else {
-        showPanelError((r && r.error) || '启动失败');
-        toast('⚠ ' + ((r && r.error) || '启动失败'));
-      }
-      updateLiveBtn();
+      showPanelError('请从工具栏图标、右键菜单或 Alt+Shift+L 启动直播字幕');
     });
-    ui.selTarget.addEventListener('change', async () => {
-      await updateSettings({ targetLang: ui.selTarget.value });
+    ui.selTarget.addEventListener('change', (event) => {
+      if (event.isTrusted) updateSettings({ targetLang: ui.selTarget.value });
     });
     ui.segMode.querySelectorAll('button').forEach((b) => {
-      b.addEventListener('click', async () => {
-        await updateSettings({ displayMode: b.dataset.v });
+      b.addEventListener('click', (event) => {
+        if (event.isTrusted) updateSettings({ displayMode: b.dataset.v });
       });
     });
-    ui.chkSite.addEventListener('change', async () => {
-      await updateSettings({ siteAuto: ui.chkSite.checked });
+    ui.chkSite.addEventListener('change', (event) => {
+      if (event.isTrusted) updateSettings({ siteAuto: ui.chkSite.checked });
     });
   }
 
@@ -565,7 +564,7 @@
     // 选中文字后弹出浮条（独立于整页翻译开关，受 selectionToolbar 设置控制）
     document.addEventListener('mouseup', (e) => {
       const s = state.settings;
-      if (!siteActive || !s || !s.selectionToolbar) return;
+      if (!e.isTrusted || !siteActive || !s || !s.selectionToolbar) return;
       if (e.composedPath().includes(ui.host)) return;
       // 等待选区稳定后再读取
       setTimeout(handleTextSelection, 0);
@@ -587,14 +586,14 @@
   function handleTextSelection() {
     if (!siteActive) return;
     const sel = window.getSelection();
-    const text = sel ? String(sel).trim() : '';
+    const text = sel ? String(sel) : '';
     const minLen = Math.max(1, (state.settings && state.settings.advanced && state.settings.advanced.minTextLength) || 2);
-    if (!sel || !sel.rangeCount || text.length < minLen) { hideSelBar(); return; }
+    if (!sel || !sel.rangeCount || text.trim().length < minLen) { hideSelBar(); return; }
     const range = sel.getRangeAt(0);
     const rect = range.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0 && !rect.top)) { hideSelBar(); return; }
     state.selection = selectionSnapshot(sel);
-    state.selText = text.slice(0, 1500);
+    state.selText = text;
     showSelBar(rect);
   }
 
@@ -632,8 +631,8 @@
     state.selection = null;
   }
 
-  async function translateSelection() {
-    if (!siteActive) return;
+  async function translateSelection(event) {
+    if (!event.isTrusted || !siteActive) return;
     const text = state.selText;
     if (!text) return;
     const version = ++selectionVersion;
@@ -644,10 +643,10 @@
     ui.selResult.classList.add('hidden');
     ui.selResult.classList.remove('err');
 
-    const r = await send({ type: 'lf:translate', texts: [text] });
+    const r = await send({ type: 'lf:translate', texts: [text.trim().slice(0, 1500)] });
     if (!ui || version !== selectionVersion) return;
     const selection = window.getSelection();
-    if (!matchesSelection(selection, state.selection) || String(selection).trim().slice(0, 1500) !== text) {
+    if (!matchesSelection(selection, state.selection) || String(selection) !== text) {
       hideSelBar();
       return;
     }
@@ -656,7 +655,7 @@
 
     if (r && r.ok && r.results && r.results[0] != null) {
       state.selResultText = r.results[0];
-      ui.selResult.textContent = r.results[0];
+      ui.selResult.textContent = r.results[0] + (text.trim().length > 1500 ? '\n（已翻译前 1500 个字符）' : '');
       ui.selResult.classList.remove('hidden', 'err');
       ui.selCopy.textContent = '复制译文';
     } else {
@@ -669,8 +668,8 @@
     positionSelBar(selection.getRangeAt(0).getBoundingClientRect());
   }
 
-  async function copySelection() {
-    if (!siteActive) return;
+  async function copySelection(event) {
+    if (!event.isTrusted || !siteActive) return;
     const result = state.selResultText;
     const text = result || state.selText;
     if (!text) return;
@@ -733,7 +732,7 @@
     ui.chkSite.checked = !!(rule && rule.auto);
 
     // 引擎名
-    const prov = (s.providers || []).find((p) => p.id === s.activeProviderId);
+    const prov = LF_ACTIVE_PROVIDER(s);
     ui.engineName.innerHTML = '引擎：<b>' + LF_VIEW.esc(prov ? prov.name : '未配置') + '</b>';
 
     updatePanelState();
@@ -870,9 +869,7 @@
         resp({ ok: true });
         return false;
       case 'lf:liveError':
-        state.live = false;
-        updateLiveBtn();
-        toast('⚠ ' + (msg.error || '直播翻译已停止'));
+        if (siteActive) toast('⚠ ' + (msg.error || '直播操作未完成'));
         resp({ ok: true });
         return false;
       default:
@@ -908,6 +905,10 @@
     for (const m of muts) {
       if (m.type !== 'childList') {
         queueElement(m.target.nodeType === 1 ? m.target : m.target.parentElement);
+        if (m.type === 'attributes' && !LF_SCAN.isSkipped(m.target)) {
+          LF_SCAN.collectLeafBlocks(m.target, dirty, 500);
+          m.target.querySelectorAll('[data-lf-marked]').forEach(addDirty);
+        }
         continue;
       }
       for (const node of m.removedNodes) LF_MARKS.pruneRemoved(node);
@@ -922,8 +923,7 @@
   }
 
   function scheduleDirty() {
-    if (!state.on) return;
-    clearTimeout(moTimer);
+    if (!state.on || moTimer !== null) return;
     moTimer = setTimeout(() => { moTimer = null; translateDirty(); }, 800);
   }
 
@@ -933,6 +933,7 @@
     const s = state.settings || {};
     const minLen = Math.max(1, (s.advanced && s.advanced.minTextLength) != null ? s.advanced.minTextLength : 2);
     const list = [];
+    const batchSize = Math.min(60, LF_NORMALIZE_NUMBER('advanced.maxUnits', s.advanced?.maxUnits));
     for (const b of dirty) {
       dirty.delete(b);
       if (!b.isConnected) { LF_MARKS.removeTranslation(b); continue; }
@@ -941,7 +942,7 @@
       LF_MARKS.removeTranslation(b);
       if (!LF_SCAN.isUsableBlock(b, minLen)) continue;
       list.push(b);
-      if (list.length >= 60) break;
+      if (list.length >= batchSize) break;
     }
     if (!list.length) {
       if (dirty.size) scheduleDirty();
@@ -960,7 +961,7 @@
       if (dirty.size !== before) scheduleDirty();
     });
     siteObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true,
-      attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'translate', 'contenteditable'] });
+      attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'translate', 'contenteditable', 'open'] });
   }
 
   /* ============================== 启动 ============================== */

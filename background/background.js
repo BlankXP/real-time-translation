@@ -106,9 +106,7 @@ async function translateTexts(texts, overrideProvider, opts = {}) {
   const signal = opts.signal;
   const cancelled = { ok: false, error: '翻译已取消' };
   if (signal?.aborted) return cancelled;
-  const prov = overrideProvider
-    || settings.providers.find((p) => p.id === settings.activeProviderId && p.enabled !== false)
-    || settings.providers.find((p) => p.enabled !== false);
+  const prov = overrideProvider || LF_ACTIVE_PROVIDER(settings);
   if (!prov) return { ok: false, error: '没有可用的翻译引擎，请到设置中启用或配置一个' };
 
   const source = settings.sourceLang || 'auto';
@@ -383,7 +381,7 @@ async function startLiveForTabInner(tabId, attempt) {
   if (LF_IS_BLOCKED_SITE(settings, attempt.url)) return { ok: false, error: '此站点已禁用 BPFlow' };
   // 双配置（阿里云百炼 / OpenAI 兼容）→ 解析出运行时扁平配置：
   // 百炼侧按所选模型自动推导 protocol / baseUrl / sampleRate
-  let voice = LF_RESOLVE_VOICE(settings.voice);
+  const voice = LF_RESOLVE_VOICE(settings.voice);
   liveLog(tabId, '启动直播转写');
   if (!voice.baseUrl) {
     liveLog(tabId, '启动中止：未配置转写引擎 baseUrl');
@@ -437,12 +435,13 @@ async function startLiveForTabInner(tabId, attempt) {
 
   await updateLive((current) => {
     if (attempt.cancelled) return false;
-    current[tabId] = { gen, url: attempt.url, at: Date.now() };
+    current[tabId] = { gen, url: attempt.url, at: Date.now(), playbackDelayMs: r.playbackDelayMs || 0 };
     return true;
   });
   if (attempt.cancelled) return cancelled;
   attempt.started = true;
-  notifyTab(tabId, { type: 'lf:liveStarted', gen });
+  notifyTab(tabId, { type: 'lf:liveStarted', gen, playbackDelayMs: r.playbackDelayMs || 0,
+    syncVideo: voice.syncVideo, videoDelayTrimMs: voice.videoDelayTrimMs });
   liveLog(tabId, '直播翻译已启动');
   return { ok: true };
 }
@@ -492,6 +491,7 @@ async function toggleLiveForTab(tabId) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  cancelPageJobs((job) => job.tabId === tabId);
   const check = async () => {
     if (startingLive.has(tabId) || (await readLive())[tabId]) await stopLive(tabId);
   };
@@ -499,10 +499,20 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (!change.url) return;
-  getPublicSettings().then((settings) => {
-    if (LF_IS_BLOCKED_SITE(settings, change.url)) return stopLive(tabId);
-  }).catch(() => console.warn('[LF-BG] 标签页策略检查失败'));
+  const documentLoading = change.status === 'loading';
+  if (!documentLoading && !change.url) return;
+  const origin = (url) => {
+    try { return new URL(url).origin; } catch (error) { return ''; }
+  };
+  const shouldStop = (url) => documentLoading || (url && origin(url) !== origin(change.url));
+  cancelPageJobs((job) => job.tabId === tabId && shouldStop(job.urls[0]));
+  const attempt = startingLive.get(tabId);
+  if (attempt && shouldStop(attempt.url)) attempt.cancelled = true;
+  readLive().then((live) => {
+    if ((attempt?.cancelled && startingLive.get(tabId) === attempt) || (live[tabId] && shouldStop(live[tabId].url))) {
+      return stopLive(tabId);
+    }
+  }).catch(() => console.warn('[LF-BG] 导航时直播捕获清理失败'));
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -555,9 +565,10 @@ cleanupStaleLive();
 
 const MESSAGE_ROLES = {
   'lf:translate': ['page'], 'lf:getSettings': ['page', 'popup'], 'lf:patchSettings': ['page', 'popup'],
+  'lf:cancelPageTranslation': ['page'],
   'lf:getEditableSettings': ['options'], 'lf:saveSettings': ['options'], 'lf:testProvider': ['options'],
   'lf:cacheStats': ['options'], 'lf:clearCache': ['options'], 'lf:openOptions': ['page'],
-  'lf:startLive': ['page', 'popup'], 'lf:toggleLive': ['popup'],
+  'lf:startLive': ['popup'], 'lf:toggleLive': ['popup'],
   'lf:stopLive': ['page', 'popup'], 'lf:liveStatus': ['page', 'popup'],
   'lf:asrResult': ['offscreen'], 'lf:off:stopped': ['offscreen'], 'lf:off:notice': ['offscreen']
 };
@@ -574,14 +585,17 @@ function messageRole(sender) {
 function validMessage(msg, role) {
   const string = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max;
   const tabId = (id) => Number.isSafeInteger(id) && id >= 0;
+  const jobId = (id) => Number.isSafeInteger(id) && id > 0;
   const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
   if (role === 'offscreen' && !(tabId(msg.tabId) && string(msg.gen, 80))) return false;
   switch (msg.type) {
     case 'lf:translate':
       return Array.isArray(msg.texts) && msg.texts.length > 0 && msg.texts.length <= 16
         && msg.texts.every((text) => string(text, 16000) && text.trim())
+        && (msg.jobId === undefined || jobId(msg.jobId))
         && (msg.lanes === undefined || [1, 2].includes(msg.lanes))
         && (msg.lane === undefined || (Number.isInteger(msg.lane) && msg.lane >= 0 && msg.lane < (msg.lanes || 1)));
+    case 'lf:cancelPageTranslation': return jobId(msg.jobId);
     case 'lf:patchSettings':
       return object(msg.patch) && Object.entries(msg.patch).every(([key, value]) => {
         if (key === 'siteAuto') return role === 'page' && typeof value === 'boolean';
@@ -602,12 +616,18 @@ function validMessage(msg, role) {
   }
 }
 
+function cancelPageJobs(matches) {
+  for (const job of pendingPageTranslations) if (matches(job)) job.controller.abort();
+}
+
 async function translateFromPage(msg, sender) {
-  const job = { urls: [sender.url, sender.tab && sender.tab.url], controller: new AbortController() };
+  const job = { tabId: sender.tab.id, documentId: sender.documentId ?? sender.url, id: msg.jobId,
+    urls: [sender.url, sender.tab.url], controller: new AbortController() };
   pendingPageTranslations.add(job);
   try {
     const settings = await getSettings();
-    if (job.controller.signal.aborted || job.urls.some((url) => LF_IS_BLOCKED_SITE(settings, url))) {
+    if (job.controller.signal.aborted) return { ok: false, error: '翻译已取消' };
+    if (job.urls.some((url) => LF_IS_BLOCKED_SITE(settings, url))) {
       return { ok: false, error: '此站点已禁用 BPFlow' };
     }
     return await translateTexts(msg.texts, null, {
@@ -631,6 +651,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       switch (msg.type) {
         case 'lf:translate': {
           sendResponse(await translateFromPage(msg, sender));
+          break;
+        }
+        case 'lf:cancelPageTranslation': {
+          cancelPageJobs((job) => job.tabId === sender.tab.id && job.id === msg.jobId
+            && job.documentId === (sender.documentId ?? sender.url));
+          sendResponse({ ok: true });
           break;
         }
         case 'lf:getSettings': {
@@ -800,10 +826,18 @@ chrome.commands.onCommand.addListener(async (command) => {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     const tab = tabs && tabs[0];
     if (!tab || tab.id == null) return;
-    const r = await toggleLiveForTab(tab.id);
-    if (!r.ok && r.error) notifyTab(tab.id, { type: 'lf:liveError', error: r.error });
+    await reportLiveToggle(tab.id);
   }
 });
+
+async function reportLiveToggle(tabId) {
+  try {
+    const result = await toggleLiveForTab(tabId);
+    if (!result.ok && result.error) notifyTab(tabId, { type: 'lf:liveError', error: result.error });
+  } catch (error) {
+    notifyTab(tabId, { type: 'lf:liveError', error: error.message || '直播操作未完成，请重试' });
+  }
+}
 
 chrome.runtime.onInstalled.addListener(() => {
   // 右键菜单：划词翻译 + 直播字幕
@@ -829,8 +863,6 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     } catch (e) { /* noop */ }
   } else if (info.menuItemId === 'lf-live') {
     // 右键菜单点击属于扩展「唤起」，满足 tabCapture 前提
-    toggleLiveForTab(tab.id).then((r) => {
-      if (!r.ok && r.error) notifyTab(tab.id, { type: 'lf:liveError', error: r.error });
-    });
+    reportLiveToggle(tab.id);
   }
 });

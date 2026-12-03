@@ -165,8 +165,8 @@
   async function callDeepl(prov, texts, source, target, signal) {
     if (!prov.apiKey) throw new Error('请先在设置中填写 DeepL API Key');
     const base = prov.plan === 'pro' ? 'https://api.deepl.com' : 'https://api-free.deepl.com';
-    const body = { text: texts, target_lang: LF.toDeepl(target) };
-    if (source && source !== 'auto') body.source_lang = LF.toDeepl(source);
+    const body = { text: texts, target_lang: LF.toDeeplTarget(target) };
+    if (source && source !== 'auto') body.source_lang = LF.toDeeplSource(source);
     const payload = JSON.stringify(body);
     if (utf8Size(payload) > MAX_DEEPL_BODY) throw new Error('DeepL 请求体超出大小上限');
     const data = await fetchJSON(base + '/v2/translate', {

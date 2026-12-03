@@ -45,7 +45,8 @@
   /** 译文缓存键：引擎标识 + 方向 + 原文 + 配置指纹 */
   function cacheKey(prov, source, target, text) {
     const id = prov.id + ':' + (prov.model || '') + ':' + source + '>' + target;
-    return hashStr(id + '\u0001' + text + '\u0001' + providerFingerprint(prov));
+    const revision = prov.type === 'deepl' ? '\u0001deepl-language-v2' : '';
+    return hashStr(id + '\u0001' + text + '\u0001' + providerFingerprint(prov) + revision);
   }
 
   /* ============================== 分片 ============================== */

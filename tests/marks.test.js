@@ -68,10 +68,11 @@ function createEl(tag) {
       node.parentNode = el.parentNode;
       arr.splice(i + 1, 0, node);
     },
+    matches(sel) { return sel.split(',').includes(el.tagName.toLowerCase()); },
     querySelector(sel) {
       if (sel === ':scope > lf-original') return el.childNodes.find((c) => c.tagName === 'LF-ORIGINAL') || null;
       if (sel === ':scope > lf-text') return el.childNodes.find((c) => c.tagName === 'LF-TEXT') || null;
-      return null;
+      return el.childNodes.find((c) => c.matches?.(sel) || c.querySelector?.(sel)) || null;
     }
   };
   // 真实 DOM 里 className 与 classList 是同一份数据，桩必须保持同步
@@ -173,6 +174,16 @@ test('替换模式：原文收进 lf-original，译文放 lf-text，可重复调
 
   applyTranslation(block, '你好（更新）', settings);
   assert.strictEqual(block.querySelector(':scope > lf-text').textContent, '你好', '已存在时不再插入');
+});
+
+test('替换模式遇到交互控件时保留页面节点并使用双语展示', () => {
+  const { block } = makeBlock();
+  const button = createEl('button');
+  block.appendChild(button);
+  applyTranslation(block, '你好', { displayMode: 'replace' }, 'hello');
+  assert.strictEqual(button.parentNode, block);
+  assert.strictEqual(block.nextElementSibling.tagName, 'LF-TRANSLATION');
+  assert.strictEqual(block.querySelector(':scope > lf-original'), null);
 });
 
 test('悬停模式：只挂 data 属性与 class，不改 DOM 结构', () => {

@@ -50,11 +50,14 @@
 
   /** Bing / Edge Translator 编码映射 */
   const BING_MAP = { 'zh-CN': 'zh-Hans', 'zh-TW': 'zh-Hant' };
-  /** DeepL 编码映射（其余取大写） */
-  const DEEPL_MAP = { 'zh-CN': 'ZH', 'zh-TW': 'ZH', 'en': 'EN-US', 'pt': 'PT-BR', 'nb': 'NB', 'auto': '' };
+  const DEEPL_TARGET = { 'zh-CN': 'ZH-HANS', 'zh-TW': 'ZH-HANT', en: 'EN-US', pt: 'PT-BR' };
 
   function toBing(code) { return BING_MAP[code] || code; }
-  function toDeepl(code) { return DEEPL_MAP[code] || String(code).toUpperCase(); }
+  function toDeeplSource(code) {
+    const value = String(code).toUpperCase();
+    return /^(DE|EN|ES|FR|PT|ZH)-/.test(value) ? value.split('-')[0] : value;
+  }
+  function toDeeplTarget(code) { return DEEPL_TARGET[code] || String(code).toUpperCase(); }
   function langName(code) { const l = BY_CODE[code]; return l ? l.name : code; }
   function langLabel(code) { const l = BY_CODE[code]; return l ? l.label : code; }
 
@@ -88,5 +91,5 @@
     'mymemory':     { label: 'MyMemory',      tag: '免费', desc: '开源翻译记忆库接口，适合轻量使用' }
   };
 
-  g.LF = { LANGS, BY_CODE, toBing, toDeepl, langName, langLabel, quickDetect, ENGINES };
+  g.LF = { LANGS, BY_CODE, toBing, toDeeplSource, toDeeplTarget, langName, langLabel, quickDetect, ENGINES };
 })(globalThis);

@@ -110,8 +110,8 @@
           <div class="card-title" data-page-node-id="CCyjdKVxDFlhFLbGMzE8Tg">自定义语言 <span class="card-sub" data-page-node-id="Yl4ToRZOfnHyMmFlcSWgAN">内置列表没有的语言可在此添加（代码需与引擎兼容，如 Google/Bing 风格）</span></div>
           <div class="custom-lang-list" id="custom-lang-list" data-page-node-id="sL404sbXPAmh3yP8u4wjqE"></div>
           <div class="inline-form" data-page-node-id="FLDSWqKquRBxmnFXD4A6ao">
-            <input type="text" id="cl-code" placeholder="语言代码，如 km" style="width:140px" data-page-node-id="xgjaWKxLB8BQdfeCntwyko">
-            <input type="text" id="cl-name" placeholder="显示名称，如 高棉语" data-page-node-id="cKhiYGXY6azKLr1rVqBwSO">
+            <input type="text" id="cl-code" aria-label="语言代码" placeholder="语言代码，如 km" style="width:140px" data-page-node-id="xgjaWKxLB8BQdfeCntwyko">
+            <input type="text" id="cl-name" aria-label="语言显示名称" placeholder="显示名称，如 高棉语" data-page-node-id="cKhiYGXY6azKLr1rVqBwSO">
             <button class="btn ghost" id="btn-add-lang" data-page-node-id="jdygaJ5poDkqvpqV4Qy2eh">添加</button>
           </div>
         </div>
@@ -165,8 +165,8 @@
               </div>
             </div>
             <div class="field" data-page-node-id="dlGwJFk8igV3yK6ObDftZu">
-              <label data-page-node-id="BEENwPjmPFEavADvhtSYEB">译文字号 <span id="font-size-val" class="val-tag" data-page-node-id="Wjpwj2CWt3fH4UnTlE9TAP">95%</span></label>
-              <input type="range" id="opt-fontsize" min="80" max="125" step="5" value="95" data-page-node-id="V85BCu3T9dKybcfnDoCE24">
+              <label for="opt-fontsize" data-page-node-id="BEENwPjmPFEavADvhtSYEB">译文字号 <span id="font-size-val" class="val-tag" data-page-node-id="Wjpwj2CWt3fH4UnTlE9TAP">95%</span></label>
+              <input type="range" id="opt-fontsize" min="60" max="200" step="5" value="95" data-page-node-id="V85BCu3T9dKybcfnDoCE24">
             </div>
             <label class="check-row" data-page-node-id="zBRWgNRGpJokVUdCyHuItG">
               <input type="checkbox" id="opt-badge" data-page-node-id="EMqSgLUUTCmbPiU3cBTr8h">
@@ -232,22 +232,22 @@
           <!-- 阿里云百炼 配置 -->
           <div id="v-bailian-block" data-page-node-id="qDryTmq0DRQmPLBDewL6PA">
             <div class="field" data-page-node-id="MroR4euT059FPZzBCjHzo1">
-              <label data-page-node-id="unx8BIh2E0cNmGtJB7sZgS">模型 <span class="req" data-page-node-id="AcalNtrvcxkT3vPPcWCxnI">*</span></label>
+              <label for="v-bl-model" data-page-node-id="unx8BIh2E0cNmGtJB7sZgS">模型 <span class="req" data-page-node-id="AcalNtrvcxkT3vPPcWCxnI">*</span></label>
               <select id="v-bl-model" data-page-node-id="VpAhiChdj78pv1IqVst5oh"></select>
               <span class="hint" id="v-bl-note" data-page-node-id="ueMwV7epJOPP6hXrASEMup"></span>
             </div>
             <div class="field" data-page-node-id="W22UcdYF0AvTdq72NCNrRU">
-              <label data-page-node-id="kou5vGmozEtC19d9wXPIOm">接口地址 <span class="hint" data-page-node-id="twvn8ZpELhClOfNPjoXnrv">（按模型自动推导）</span></label>
+              <label for="v-bl-baseurl" data-page-node-id="kou5vGmozEtC19d9wXPIOm">接口地址 <span class="hint" data-page-node-id="twvn8ZpELhClOfNPjoXnrv">（按模型自动推导）</span></label>
               <input type="text" id="v-bl-baseurl" spellcheck="false" disabled data-page-node-id="HW2h7qOVOp2jJ3W1KRBFBW">
               <span class="hint" id="v-bl-baseurl-hint" data-page-node-id="JXKCoTDJOG1pZjDMsePGLO"></span>
             </div>
             <div class="field" data-page-node-id="2cglslilQJ8XCRJYT5HmEa">
-              <label data-page-node-id="sCYYMFIDpQPKMs2X0VKSbS">自定义接口地址 <span class="hint" data-page-node-id="xMlBsHQUiXzhU9nhmB7qPk">（可选，用于专属端点）</span></label>
+              <label for="v-bl-baseurl-custom" data-page-node-id="sCYYMFIDpQPKMs2X0VKSbS">自定义接口地址 <span class="hint" data-page-node-id="xMlBsHQUiXzhU9nhmB7qPk">（可选，用于专属端点）</span></label>
               <input type="text" id="v-bl-baseurl-custom" placeholder="留空 = 使用上方自动推导的官方地址" spellcheck="false" data-page-node-id="1IllZ2fzyaNjLhGwPDv4dB">
               <span class="hint" id="v-bl-custom-hint" data-page-node-id="NMEQTUX3ZGvZSYXmf1bDEk">使用百炼专属端点（形如 <code data-page-node-id="wqymdA2sUFwRQVHLaCITAq">https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1</code>）时填写，需把 <code data-page-node-id="z1H75CepQS2oa0Z2qJAw7G">{WorkspaceId}</code> 替换为真实业务空间 ID。注意：业务空间端点通常只服务空间内部署的模型，若转写持续报 HTTP 400，请清空此项改用官方地址</span>
             </div>
             <div class="field" data-page-node-id="izBYUOuOQGos1PohWMe3IF">
-              <label data-page-node-id="LGvv2brswaC7EGeQMZmMRu">API Key</label>
+              <label for="v-bl-apikey" data-page-node-id="LGvv2brswaC7EGeQMZmMRu">API Key</label>
               <div class="key-wrap" data-page-node-id="De86DE1vfIebbSvMauG2Yn">
                 <input type="password" id="v-bl-apikey" placeholder="sk-…" spellcheck="false" data-page-node-id="32gU4ZICa3QxalJaY49oBt">
                 <button type="button" class="eye" id="v-bl-eye" data-page-node-id="QGOBI5peRrwCvwiFAvwPc0">显示</button>
@@ -262,16 +262,16 @@
               <div class="preset-chips" id="v-presets" data-page-node-id="tnVbubr8z7lEqAqi51w7BL"></div>
             </div>
             <div class="field" data-page-node-id="fAqFYtXYEAR4EFmshfteT1">
-              <label data-page-node-id="QamlHLKpTWdqRUuHFXdyh8">接口地址 Base URL <span class="req" data-page-node-id="qVSuuFMRJJmquiT12AwoEX">*</span></label>
+              <label for="v-oa-baseurl" data-page-node-id="QamlHLKpTWdqRUuHFXdyh8">接口地址 Base URL <span class="req" data-page-node-id="qVSuuFMRJJmquiT12AwoEX">*</span></label>
               <input type="text" id="v-oa-baseurl" placeholder="https://api.openai.com/v1" spellcheck="false" data-page-node-id="cWyV71rEhCJqGq4C2WUmwm">
               <span class="hint" id="v-oa-baseurl-hint">音频与密钥会发送到该地址；密钥仅保存在本机浏览器</span>
             </div>
             <div class="field" data-page-node-id="j1gcwvtu7SBTQAH6xwiXvI">
-              <label data-page-node-id="OvWXybKGzDHYjyek0wsjj0">转写模型 <span class="req" data-page-node-id="oykPfQFzyYedRJkp9zwSYV">*</span></label>
+              <label for="v-oa-model" data-page-node-id="OvWXybKGzDHYjyek0wsjj0">转写模型 <span class="req" data-page-node-id="oykPfQFzyYedRJkp9zwSYV">*</span></label>
               <input type="text" id="v-oa-model" placeholder="whisper-1" spellcheck="false" data-page-node-id="sdoxP9yur0xJCP1COQwbVP">
             </div>
             <div class="field" data-page-node-id="VEgGeCzGmvkpUxCEpvdRcj">
-              <label data-page-node-id="g5QbuLuBqRSxJc5EpIZv6w">API Key</label>
+              <label for="v-oa-apikey" data-page-node-id="g5QbuLuBqRSxJc5EpIZv6w">API Key</label>
               <div class="key-wrap" data-page-node-id="CcDDHVFZ5s4fmh2wPbT1Oi">
                 <input type="password" id="v-oa-apikey" placeholder="sk-…" spellcheck="false" data-page-node-id="ZSGmjob7qbzGIZnuyp0XLg">
                 <button type="button" class="eye" id="v-oa-eye" data-page-node-id="eQGZA7EnCgZXq6jIhsJqYo">显示</button>
@@ -283,12 +283,12 @@
               <input type="checkbox" id="v-syncvideo" data-page-node-id="FhXCKKZhP0Rh0wiPdGxaPK">
               <span data-page-node-id="q6dLti1rEBGYvccd1W2rOY"><b data-page-node-id="X1TRH8F2g5DNnvVvK3tgiN">同步画面</b>：视频、声音、字幕三者一起延迟（画面经覆盖层延迟重放，整体比直播源晚「同步延迟」时长）</span>
             </label>
-            <label data-page-node-id="s0vqBSggiBYc9BivawQDvc">同步延迟 <span id="v-delay-val" class="val-tag" data-page-node-id="E51IeMnkTfDAvPZbqmFxGg">关闭</span></label>
+            <label for="v-delay" data-page-node-id="s0vqBSggiBYc9BivawQDvc">同步延迟 <span id="v-delay-val" class="val-tag" data-page-node-id="E51IeMnkTfDAvPZbqmFxGg">关闭</span></label>
             <input type="range" id="v-delay" min="0" max="30" step="0.5" value="0" data-page-node-id="CoUiqVuJ9EH96WJRD1UbpS">
             <span class="hint" data-page-node-id="yWLwVOL9IFW97FGZ5ofUHa">字幕链路有时延（识别+翻译），把回放延迟到 ≥ 链路耗时后，字幕会与画面同时出现。建议配 <b data-page-node-id="mlcMKaSBWBE0y4rE5FK9gT">8~10 秒</b>，从小到大微调到「字随画走」。设为 0 关闭。开启「同步画面」时原画面被覆盖层替代（含声音）；不开启则只延迟声音、画面实时。修改后需重新开启直播字幕生效</span>
           </div>
           <div class="field" data-page-node-id="VD3wm8Sbtzgv9SXkqqUZN2">
-            <label data-page-node-id="ERhtP17BdPfTJ2tfdnczY6">画面延迟微调 <span id="v-vtrim-val" class="val-tag" data-page-node-id="NW8OwLVNTn7TpPglb6GHhM">±0</span></label>
+            <label for="v-vtrim" data-page-node-id="ERhtP17BdPfTJ2tfdnczY6">画面延迟微调 <span id="v-vtrim-val" class="val-tag" data-page-node-id="NW8OwLVNTn7TpPglb6GHhM">±0</span></label>
             <input type="range" id="v-vtrim" min="-3" max="3" step="0.25" value="0" data-page-node-id="CCBqUy8Z1PjougRRqDaWAN">
             <span class="hint" data-page-node-id="X5jgN56aXW5sDu77lZ9RME">单独补偿画面相对声音的偏差：画面链路（1 秒分片 + 缓冲）固有延迟比声音多约 <b data-page-node-id="f0HZTGsuc6hkSEAsxDwSFN">1~2 秒</b>。<b data-page-node-id="BESva9cKHCtK9NhAzMPulE">画面慢于声音（口型对不上）→ 负值</b>让画面提前；画面快于声音 → 正值。步进 0.25 秒，对照口型微调。修改后需重新开启直播字幕生效</span>
           </div>
@@ -296,7 +296,7 @@
             <span class="hint" data-page-node-id="ZdTwAdtt0YMrRjIGBea1ED">音频编码为 <b data-page-node-id="x8HqJsQPosVhYkynoYpdUQ">WAV 16kHz 单声道</b>、约 5 秒一片上传。配置保存在本机，密钥不参与 Chrome 账号同步</span>
           </div>
           <div class="field" data-page-node-id="TqLgC5Fj3k75NE25K3I85h">
-            <label data-page-node-id="tgEu8lAXgUnK5AxssrNdpG">源语言提示 <span class="hint" data-page-node-id="ALLkA52jHKf6nh2RskrpVJ">（提升识别准确率，不确定就选自动）</span></label>
+            <label for="v-lang" data-page-node-id="tgEu8lAXgUnK5AxssrNdpG">源语言提示 <span class="hint" data-page-node-id="ALLkA52jHKf6nh2RskrpVJ">（提升识别准确率，不确定就选自动）</span></label>
             <select id="v-lang" data-page-node-id="N3jHXTQdy9HbVPX29nzwYh"></select>
           </div>
         </div>
@@ -315,16 +315,16 @@
           <div class="card-title" data-page-node-id="AlV0y9a7t56hyLoqwILlz5">性能</div>
           <div class="style-grid" data-page-node-id="nLE40a2oTLtAQ5dZN7apIt">
             <div class="field" data-page-node-id="9K3B5L9AmnQK8tyuZLthOF">
-              <label data-page-node-id="iw8MitkFzHDDrQUUA1DvZZ">并发请求数 <span id="concurrency-val" class="val-tag" data-page-node-id="41KD1NTllMU5v7Qn7hFBKE">4</span></label>
+              <label for="opt-concurrency" data-page-node-id="iw8MitkFzHDDrQUUA1DvZZ">并发请求数 <span id="concurrency-val" class="val-tag" data-page-node-id="41KD1NTllMU5v7Qn7hFBKE">4</span></label>
               <input type="range" id="opt-concurrency" min="1" max="8" step="1" value="4" data-page-node-id="QNxZazDs6aaazIIUfmZzH2">
               <span class="hint" data-page-node-id="yuPlPvd0SDGmICIiPhvSv1">过高可能触发引擎限流</span>
             </div>
             <div class="field" data-page-node-id="pUnCYgcF1LvOj51iKC1fpN">
-              <label data-page-node-id="8K32qNPMmtde5o6tr91ahX">最小翻译文本长度（字符）</label>
-              <input type="number" id="opt-minlen" min="1" max="50" step="1" value="2" style="width:110px" data-page-node-id="vZF7sce3BObvC9fLB0PoS0">
+              <label for="opt-minlen" data-page-node-id="8K32qNPMmtde5o6tr91ahX">最小翻译文本长度（字符）</label>
+              <input type="number" id="opt-minlen" min="1" max="40" step="1" value="2" style="width:110px" data-page-node-id="vZF7sce3BObvC9fLB0PoS0">
             </div>
             <div class="field" data-page-node-id="He2NCFSv3IIW2oAmwl0GUR">
-              <label data-page-node-id="m5QN3PElzcjKLwlI3la9ql">单页最大翻译块数</label>
+              <label for="opt-maxunits" data-page-node-id="m5QN3PElzcjKLwlI3la9ql">单页最大翻译块数</label>
               <input type="number" id="opt-maxunits" min="50" max="3000" step="50" value="600" style="width:110px" data-page-node-id="VpxFSMFXjM1EhyfgmT628S">
               <span class="hint" data-page-node-id="038iCIiMHsu8VUCp1s734a">防止超长页面请求过多</span>
             </div>
@@ -348,7 +348,7 @@
           <div class="row-between" style="margin-bottom:10px" data-page-node-id="EaIICZAk3sC3dVL7OddEWt">
             <span class="hint" style="margin:0" data-page-node-id="5ZU2QAmSWnrgJH8fq967eO">以下站点打开时<b data-page-node-id="5S1acxj6X1Hg5IB3m1cTmz">自动翻译</b>：</span>
             <div class="inline-form" style="gap:6px" data-page-node-id="1Xd689giPHWHfY6PT2Cies">
-              <input type="text" id="site-auto-input" placeholder="example.com" style="width:180px" data-page-node-id="jZeHrxJT5qAJlIlUoYe0wF">
+              <input type="text" id="site-auto-input" aria-label="自动翻译站点域名" placeholder="example.com" style="width:180px" data-page-node-id="jZeHrxJT5qAJlIlUoYe0wF">
               <button class="btn ghost" id="btn-add-auto-site" data-page-node-id="phGiyVlK2KnIdTpqIw0RE5">添加</button>
             </div>
           </div>
@@ -356,7 +356,7 @@
           <div class="row-between" style="margin:12px 0 10px" data-page-node-id="pjPLHP3tlzUjwHFhk3KcI3">
             <span class="hint" style="margin:0" data-page-node-id="4vZ9XE95JqvrFpoeLsZhou">以下站点<b data-page-node-id="01AV3qA5x9JHiu1dAyMxzD">完全禁用</b>（不注入悬浮球）：</span>
             <div class="inline-form" style="gap:6px" data-page-node-id="iGOqpHNMeBa8VhuFAM9kyp">
-              <input type="text" id="site-black-input" placeholder="example.com" style="width:180px" data-page-node-id="edRiy6fjnynxotnBYmpdQf">
+              <input type="text" id="site-black-input" aria-label="禁用站点域名" placeholder="example.com" style="width:180px" data-page-node-id="edRiy6fjnynxotnBYmpdQf">
               <button class="btn ghost" id="btn-add-black-site" data-page-node-id="7SLIW2V29t9YzfNKRjFLPn">添加</button>
             </div>
           </div>
@@ -418,16 +418,16 @@
           <div class="preset-chips" id="dlg-presets" data-page-node-id="LcnAb7UnZowAwBjZmbkybE"></div>
         </div>
         <div class="field" data-page-node-id="nSNl0aroWyYQzkbQGb6LMY">
-          <label data-page-node-id="LY4X2GTwNaSHHBWD9SH9WV">接口地址 Base URL <span class="req" data-page-node-id="ydYY5TW99bvpFDnxPEdFDN">*</span></label>
+          <label for="f-baseurl" data-page-node-id="LY4X2GTwNaSHHBWD9SH9WV">接口地址 Base URL <span class="req" data-page-node-id="ydYY5TW99bvpFDnxPEdFDN">*</span></label>
           <input type="text" id="f-baseurl" placeholder="https://api.deepseek.com/v1" spellcheck="false" data-page-node-id="GqHaYkKbGhBKXJ2jEwAiqE">
           <span class="hint" id="dlg-baseurl-hint">原文会发送到该地址；密钥仅保存在本机浏览器</span>
         </div>
         <div class="field" data-page-node-id="hFn40CPXbRcVvVBf9LvM5E">
-          <label data-page-node-id="BgiWL4EaUGDR55Hopxf3OB">模型名称 <span class="req" data-page-node-id="3StGjjHOn7ILOf2VuMs9kX">*</span></label>
+          <label for="f-model" data-page-node-id="BgiWL4EaUGDR55Hopxf3OB">模型名称 <span class="req" data-page-node-id="3StGjjHOn7ILOf2VuMs9kX">*</span></label>
           <input type="text" id="f-model" placeholder="deepseek-chat" spellcheck="false" data-page-node-id="PIE1OsEuhkUlfM8YL7acyu">
         </div>
         <div class="field" data-page-node-id="H83u0vBfuiRDHkAjE11rWH">
-          <label data-page-node-id="eOQlpAitXz9JfvrqNiffqF">API Key</label>
+          <label for="f-apikey" data-page-node-id="eOQlpAitXz9JfvrqNiffqF">API Key</label>
           <div class="key-wrap" data-page-node-id="hrn2HwIIcoMcnpFxCf3M55">
             <input type="password" id="f-apikey" placeholder="sk-…" spellcheck="false" data-page-node-id="oBrwE3KBNKEWQ6DTNbwJut">
             <button type="button" class="eye" id="btn-eye" data-page-node-id="tVVtm0b6nfUD8ooIAbwSXD">显示</button>
@@ -437,12 +437,12 @@
         <details class="adv-details" data-page-node-id="acN3pUepDlHyvhH1PkYGUa">
           <summary data-page-node-id="Ds1HxanVu8d88qbiqDPyrl">高级选项</summary>
           <div class="field" data-page-node-id="rYoO0d2vwgivYK5eU9WEUW">
-            <label data-page-node-id="iDthrg3ZkpSA93XJCu4qrT">温度 temperature</label>
-            <input type="number" id="f-temp" step="0.1" min="0" max="1" value="0.1" style="width:110px" data-page-node-id="0XNsojlDT8wzgecc9aHwW2">
+            <label for="f-temp" data-page-node-id="iDthrg3ZkpSA93XJCu4qrT">温度 temperature</label>
+            <input type="number" id="f-temp" step="0.1" min="0" max="2" value="0.1" style="width:110px" data-page-node-id="0XNsojlDT8wzgecc9aHwW2">
             <span class="hint" data-page-node-id="Uj7SKLtWsaR1euqFcKKsOz">翻译建议保持 0 ~ 0.3</span>
           </div>
           <div class="field" data-page-node-id="U6t7Hjj5H4yBzoFa2R0ezN">
-            <label data-page-node-id="rhS0O355yf5xqw5Cc4Ufjn">自定义提示词（可选）</label>
+            <label for="f-prompt" data-page-node-id="rhS0O355yf5xqw5Cc4Ufjn">自定义提示词（可选）</label>
             <textarea id="f-prompt" rows="3" placeholder="可用变量：{source} 源语言 · {target} 目标语言 · {texts} JSON 文本数组。留空使用内置提示词。" spellcheck="false"></textarea>
           </div>
         </details>
@@ -450,7 +450,7 @@
 
       <div id="dlg-deepl-only" class="hidden" data-page-node-id="wuVQIm5EHaqD3ELil6kt8G">
         <div class="field" data-page-node-id="z6k6F7jqFTxhu4UZODVbxc">
-          <label data-page-node-id="kNk7p0IyxsCdT6CAGT22ss">API Key <span class="req" data-page-node-id="bzlKKLfWKZPLwwHK7ymhsB">*</span></label>
+          <label for="f-deepl-key" data-page-node-id="kNk7p0IyxsCdT6CAGT22ss">API Key <span class="req" data-page-node-id="bzlKKLfWKZPLwwHK7ymhsB">*</span></label>
           <div class="key-wrap" data-page-node-id="hKTPYqDOL32QYkFIFz674Q">
             <input type="password" id="f-deepl-key" placeholder="xxxxxxxx-xxxx-…:fx" spellcheck="false" data-page-node-id="5vbYJQN3My132nZFBr1R5D">
             <button type="button" class="eye" id="btn-eye-2" data-page-node-id="x9gJjZgeOdZZgxkr9dKgF8">显示</button>
@@ -467,7 +467,7 @@
       </div>
 
       <div class="field" id="dlg-name-row" data-page-node-id="zF4xg90SSg2pOnfdxS6Osf">
-        <label data-page-node-id="89a6SJMG56VtbSqPcJGlI5">显示名称</label>
+        <label for="f-name" data-page-node-id="89a6SJMG56VtbSqPcJGlI5">显示名称</label>
         <input type="text" id="f-name" placeholder="我的翻译引擎" spellcheck="false" data-page-node-id="ZIJWxKBSiPYbQA9cUzecl6">
       </div>
     </div>

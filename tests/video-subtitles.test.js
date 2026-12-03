@@ -101,7 +101,7 @@ function bootVideo(settings, { initialVideo = true, hostname = 'test.example' } 
     clearTimeout(id) { timers.delete(id); },
     setInterval() { intervals.add(++timerId); return timerId; }, clearInterval(id) { intervals.delete(id); }
   });
-  for (const file of ['shared/defaults.js', 'content/video.js']) {
+  for (const file of ['shared/defaults.js', 'content/video-sync.js', 'content/video.js']) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, file), 'utf8'), sandbox, { filename: file });
   }
   return { ...media, requests, node, body, documentElement, element, makeVideo, timers, intervals, documentQueries, observers, doc,
@@ -162,6 +162,21 @@ test('停用 CC 时恢复原生显示和注销监听，且跳过元数据轨道'
   player.tracks.emit('change');
   player.change({ videoSubtitle: { enabled: false } });
   assert.equal(player.subtitles.mode, 'disabled');
+});
+
+test('次要播放器保留原生字幕和自己的字幕轨', async () => {
+  const page = bootVideo({});
+  await settle();
+  const secondary = page.makeVideo('Secondary cue');
+  secondary.video.getBoundingClientRect = () => ({ width: 300, height: 180 });
+  page.body.appendChild(secondary.anchor);
+  page.mutate(page.documentElement, [secondary.anchor]);
+  page.runTimer(40);
+  assert.equal(page.subtitles.mode, 'hidden');
+  assert.equal(secondary.subtitles.mode, 'showing');
+  assert.equal(secondary.subtitles.count('cuechange'), 0);
+  page.runTimer(60);
+  assert.equal(page.requests[0].msg.texts[0], 'Same cue');
 });
 
 test('无视频页面不创建轮询或全树深查，无关 DOM 变动不触发新的播放器扫描', async () => {

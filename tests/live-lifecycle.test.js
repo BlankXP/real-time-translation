@@ -87,6 +87,19 @@ test('将直播来源加入黑名单会停止该标签页的捕获', async () =>
   assert.ok(ctx.messages.some((msg) => msg.type === 'lf:off:stop' && msg.tabId === 11));
 });
 
+test('页面重新加载和跨源导航会停止对应直播，站内地址变化保留会话', async () => {
+  const ctx = liveBackground();
+  for (const tabId of [11, 12]) assert.equal((await ctx.start(tabId)).ok, true);
+  ctx.chrome.tabs.onUpdated.emit(11, { url: 'https://www.site11.test/#section' });
+  await turn();
+  assert.equal((await ctx.status(11)).live, true);
+  ctx.chrome.tabs.onUpdated.emit(11, { url: 'https://other.test/' });
+  ctx.chrome.tabs.onUpdated.emit(12, { status: 'loading' });
+  await turn();
+  assert.equal((await ctx.status(11)).live, false);
+  assert.equal((await ctx.status(12)).live, false);
+});
+
 test('直播字幕翻译与网页共用请求上限，日志不包含实际字幕文本', async () => {
   const ctx = liveBackground();
   ctx.sync.settings.providers = [{ id: 'google', type: 'google-free', enabled: true }];
@@ -263,9 +276,28 @@ test('转写日志只报告状态，失败通知也不会回显上游敏感文�
   assert.equal(await execute(), '');
   assert.match(offscreen.logs.join(' '), /转写完成，耗时/);
   assert.doesNotMatch(offscreen.logs.join(' '), /private /);
-  const notice = offscreen.messages.find((msg) => msg.type === 'lf:off:notice' && msg.level === 'error');
-  assert.match(notice.text, /HTTP 401/);
-  assert.doesNotMatch(notice.text, /private /);
+  const notice = offscreen.messages.find((msg) => msg.type === 'lf:off:stopped');
+  assert.match(notice.error, /HTTP 401/);
+  assert.doesNotMatch(notice.error, /private /);
+  assert.equal(offscreen.stats.tracksStopped, 1);
+});
+
+test('转写限流时遵循 Retry-After，暂停后续音频上传', async () => {
+  let uploads = 0;
+  const offscreen = offscreenHarness({ fetch: async () => {
+    uploads++;
+    return { ok: false, status: 429, headers: new Headers({ 'Retry-After': '30' }) };
+  } });
+  assert.equal((await offscreen.start()).ok, true);
+  await turn();
+  const pcm = Float32Array.from({ length: 80000 }, (_, i) => 0.25 * Math.sin(2 * Math.PI * i / 80));
+  offscreen.emitSamples(pcm, 0);
+  await turn();
+  assert.equal(uploads, 1);
+  assert.ok(offscreen.evaluate('sessions.get(1).retryAt - Date.now() > 20000'));
+  offscreen.emitSamples(pcm, pcm.length);
+  assert.equal(uploads, 1);
+  await offscreen.stop();
 });
 
 test('弹窗可以取消启动，迟到的启动成功响应不会把按钮改回停止', async () => {

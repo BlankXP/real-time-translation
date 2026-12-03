@@ -49,7 +49,7 @@ async function startCapture(msg) {
   const { tabId, streamId, voice, gen } = msg;
   if (!gen || !voice || voice.protocol === 'paraformer-async') return { ok: false, error: '语音转写协议不支持捕获' };
   if (sessions.has(tabId)) return { ok: false, error: '此标签页已有音频捕获' };
-  const session = { gen, stopped: false, controllers: new Set() };
+  const session = { gen, stopped: false, controllers: new Set(), retryAt: 0, rateLimits: 0 };
   sessions.set(tabId, session);
   const cancelled = { ok: false, error: '启动已取消' };
   const ended = (error) => {
@@ -59,6 +59,7 @@ async function startCapture(msg) {
         () => { void chrome.runtime.lastError; });
     } catch (e) { /* noop */ }
   };
+  session.end = ended;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -114,7 +115,7 @@ async function startCapture(msg) {
       audioEl.srcObject = stream;
       audioEl.autoplay = true;
       document.body.appendChild(audioEl);
-      audioEl.play().catch(() => { /* noop */ });
+      audioEl.play().catch(() => ended('无法恢复本页声音，直播转写已停止'));
       if (delaySec > 0) {
         notice(tabId, 'info', '当前环境不支持声音延迟（AudioContext 不可用），声音与字幕保持原有偏移');
       }
@@ -123,7 +124,7 @@ async function startCapture(msg) {
     notice(tabId, 'info', '已捕获本页音频（' + tracks.length + ' 条音轨）');
     log(tabId, '音频捕获成功（音轨 ' + tracks.length + ' 条），开始滚动录音');
     session.controller = createWavRecorder(stream, tabId, voice, session, ended);
-    return { ok: true };
+    return { ok: true, playbackDelayMs: session.playCtx ? delaySec * 1000 : 0 };
   } catch (e) {
     stopCapture(tabId, gen);
     log(tabId, '音频捕获失败');
@@ -207,7 +208,7 @@ function createWavRecorder(stream, tabId, voice, S, onFatal) {
   /** 处理一片：VAD → WAV 编码 → 转写，空文本也占位保序。 */
   async function processChunk(item) {
     const n = item.seq;
-    if (S.stopped) return '';
+    if (S.stopped || Date.now() < S.retryAt) return '';
     if (rmsOf(item.pcm) < 0.005 || !hasSpeech(item.pcm, ASR_SAMPLE_RATE)) {
       log(tabId, '片#' + n + ' 判定为静音或无语音，跳过转写');
       // 静音/无语音片：首片时提示一次，之后保持安静，避免刷屏
@@ -224,6 +225,9 @@ function createWavRecorder(stream, tabId, voice, S, onFatal) {
       notice(tabId, 'info', '音频就绪（' + Math.round(wav.size / 1024) + 'KB / 片），正在转写…');
     }
     const text = await transcribe(wav, tabId, voice, S);
+    if (Date.now() < S.retryAt) {
+      for (const waiting of queue.splice(0)) settle(waiting.seq, '', waiting.beganAt);
+    }
     return text || '';
   }
 
@@ -245,7 +249,7 @@ function createWavRecorder(stream, tabId, voice, S, onFatal) {
 
   /** 入队（录制顺序即序号顺序） */
   function enqueue(pcm, beganAt) {
-    if (S.stopped) return;
+    if (S.stopped || Date.now() < S.retryAt) return;
     const item = { seq: ++enqueueSeq, pcm, beganAt };
     queue.push(item);
     while (queue.length > PIPE_MAX_QUEUE) {
@@ -553,7 +557,10 @@ async function transcribe(blob, tabId, voice, session) {
       ? await transcribeDashScope(blob, v, base, ctrl.signal)
       : await transcribeOpenAI(blob, v, base, ctrl.signal);
     if (session?.stopped) return '';
-    if (failState[tabId]) failState[tabId].fails = 0; // 成功即清零
+    if (Date.now() >= session.retryAt) {
+      session.rateLimits = 0;
+      if (failState[tabId]) failState[tabId].fails = 0;
+    }
     log(tabId, '转写完成，耗时 ' + (Date.now() - startedAt) + 'ms');
   } catch (e) {
     if (session?.stopped) return '';
@@ -561,6 +568,14 @@ async function transcribe(blob, tabId, voice, session) {
     if (e && e.skip) {
       log(tabId, '转写跳过：无有效语音');
       return '';
+    }
+    if (e?.status === 401 || e?.status === 403) {
+      session.end(e.message + '，直播转写已停止');
+      return '';
+    }
+    if (e?.status === 429) {
+      const delay = Math.min(60000, 5000 * 2 ** Math.min(session.rateLimits++, 4));
+      session.retryAt = Math.max(session.retryAt, Date.now() + (e.retryAfter ?? delay));
     }
     if (ctrl.signal.aborted) {
       log(tabId, '转写超时（30 秒无响应），已中止本次请求');
@@ -586,12 +601,20 @@ async function transcribe(blob, tabId, voice, session) {
 
 class TranscriptionError extends Error { }
 
-function httpError(status) {
+function httpError(response) {
+  const { status } = response;
   let hint = '请稍后重试或检查转写服务状态';
   if (status === 400 || status === 404) hint = '请检查接口地址和转写模型配置';
   if (status === 401 || status === 403) hint = '请检查 API Key 和接口权限';
   if (status === 429) hint = '服务限流，请稍后重试';
-  return new TranscriptionError('转写请求失败（HTTP ' + status + '），' + hint);
+  const error = new TranscriptionError('转写请求失败（HTTP ' + status + '），' + hint);
+  error.status = status;
+  const retryAfter = response.headers?.get('Retry-After')?.trim();
+  if (status === 429 && retryAfter) {
+    const delay = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+    if (Number.isFinite(delay)) error.retryAfter = Math.max(1000, delay);
+  }
+  return error;
 }
 
 /** OpenAI 兼容：multipart/form-data */
@@ -609,7 +632,7 @@ async function transcribeOpenAI(blob, v, base, signal) {
     body: fd,
     signal
   });
-  if (!res.ok) throw httpError(res.status);
+  if (!res.ok) throw httpError(res);
   const data = await res.json();
   if (typeof data?.text !== 'string') throw new TranscriptionError('转写返回格式异常，请检查模型与协议设置');
   return data.text.trim();
@@ -670,19 +693,20 @@ async function transcribeDashScope(blob, v, base, signal) {
  * @returns {Promise<Error>} 带 .skip 标记（跳过）或普通错误
  */
 async function dashscopeError(res) {
+  if (res.status !== 400) return httpError(res);
   let body = null;
   try { body = JSON.parse(await res.text()); } catch (e) { /* 非 JSON 错误体 */ }
   const code = (body && body.code) || '';
   const message = (body && body.message) || '';
 
   // 无有效语音：与静音同等对待，直接跳过
-  if (res.status === 400 && code === 'CLIENT_ERROR' && typeof message === 'string'
+  if (code === 'CLIENT_ERROR' && typeof message === 'string'
     && /\bASR_RESPONSE_HAVE_NO_WORDS\b/i.test(message)) {
     const err = new Error('该片段无有效语音');
     err.skip = true;
     return err;
   }
-  return httpError(res.status);
+  return httpError(res);
 }
 
 /**

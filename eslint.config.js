@@ -11,6 +11,9 @@ const globals = require('globals');
 const LF_GLOBALS = {
   LF: 'readonly',
   LF_DEFAULTS: 'readonly',
+  LF_NORMALIZE_NUMBER: 'readonly',
+  LF_ACTIVE_PROVIDER: 'readonly',
+  LF_TRANSLATION_PROFILE: 'readonly',
   LF_MERGE: 'readonly',
   LF_PRESETS: 'readonly',
   LF_VOICE_PRESETS: 'readonly',
@@ -38,7 +41,8 @@ const LF_GLOBALS = {
   LF_SCAN: 'readonly',
   LF_MARKS: 'readonly',
   LF_UI_CSS: 'readonly',
-  LF_VIEW: 'readonly'
+  LF_VIEW: 'readonly',
+  LF_CREATE_VIDEO_SYNC: 'readonly'
 };
 
 const RULES = {
@@ -72,7 +76,7 @@ const RULES = {
 
 module.exports = [
   {
-    ignores: ['node_modules/**', 'demo/**', '**/*.min.js']
+    ignores: ['node_modules/**', 'demo/**', 'dist/**', '**/*.min.js']
   },
 
   // 扩展脚本：内容脚本 / 扩展页面（浏览器环境 + 扩展 API）

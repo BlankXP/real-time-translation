@@ -137,7 +137,7 @@ async function toggleLive(chrome, page) {
 test('Chrome 安装、设置迁移、网页翻译、音频捕获和 Worker 重启', { timeout: 90000 }, async (t) => {
   const service = await localService();
   t.after(service.close);
-  const chrome = await launchChrome(ROOT);
+  const chrome = await launchChrome(process.env.CHROME_EXTENSION_PATH || ROOT);
   t.after(chrome.close);
   const version = await chrome.send('Browser.getVersion');
   const major = Number(version.product.match(/\/(\d+)/)[1]);
@@ -187,6 +187,28 @@ test('Chrome 安装、设置迁移、网页翻译、音频捕获和 Worker 重�
   assert.equal((await sendPage({ type: 'lf:toggle', value: false })).ok, true);
   await until('还原网页原文', () => page.eval((text) => document.querySelector('#fixture').innerText === text, original));
 
+  await page.eval(() => {
+    const main = document.querySelector('main');
+    const interactive = document.createElement('p');
+    interactive.innerHTML = 'Read <a href="#details">more details</a> <button>Apply</button>';
+    interactive.id = 'interactive';
+    main.appendChild(interactive);
+    const collapsed = document.createElement('section');
+    collapsed.id = 'collapsed';
+    collapsed.hidden = true;
+    collapsed.innerHTML = '<p>Newly visible content.</p>';
+    main.appendChild(collapsed);
+  });
+  assert.equal((await sendPage({ type: 'lf:toggle', value: true })).ok, true);
+  await until('替换模式保留网页按钮和链接', () => page.eval(() => {
+    const paragraph = document.querySelector('#interactive');
+    return paragraph.nextElementSibling?.tagName === 'LF-TRANSLATION'
+      && Array.from(paragraph.querySelectorAll('a,button')).every((control) => control.checkVisibility());
+  }));
+  await page.eval(() => { document.querySelector('#collapsed').hidden = false; });
+  await until('展开容器后自动补译', () => page.eval(() => !!document.querySelector('#collapsed lf-text')));
+  await sendPage({ type: 'lf:toggle', value: false });
+
   // Confirm Chrome rejects capture before the real extension keyboard shortcut grants activeTab.
   assert.equal((await worker.eval((id) => startLiveForTab(id), tabId)).code, 'needInvocation');
   const { result: audio } = await page.command('Runtime.evaluate', {
@@ -223,16 +245,66 @@ test('Chrome 安装、设置迁移、网页翻译、音频捕获和 Worker 重�
   assert.equal((await readLive()).gen, live.gen);
   assert.equal(await trackState(), 'live');
 
-  await page.eval(() => document.querySelector('#lf-video-host').shadowRoot.getElementById('lv-stop').click());
+  const stopPoint = await page.eval(() => {
+    const button = document.querySelector('#lf-video-host').shadowRoot.getElementById('lv-stop');
+    const rect = button.getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, button: 'left', clickCount: 1 };
+  });
+  await page.command('Input.dispatchMouseEvent', { ...stopPoint, type: 'mousePressed' });
+  await page.command('Input.dispatchMouseEvent', { ...stopPoint, type: 'mouseReleased' });
   await until('停止后释放捕获轨道及会话', async () => await trackState() === 'ended' && !await readLive());
   const stoppedUploads = service.uploads.length;
   await delay(5500);
   assert.equal(service.uploads.length, stoppedUploads);
 
+  const baseline = (await readSettings()).settings;
+  const withDelay = { ...baseline, voice: { ...baseline.voice, playbackDelayMs: 1000, syncVideo: true } };
+  const saved = await options.eval((before, settings) => chrome.runtime.sendMessage({
+    type: 'lf:saveSettings', baseline: before, settings
+  }), baseline, withDelay);
+  assert.equal(saved.ok, true);
+  await page.eval(async () => {
+    const player = document.createElement('div');
+    player.style.position = 'relative';
+    const video = document.createElement('video');
+    video.muted = true;
+    video.width = 480;
+    video.height = 270;
+    player.appendChild(video);
+    document.body.appendChild(player);
+    const canvas = document.createElement('canvas');
+    canvas.width = 480;
+    canvas.height = 270;
+    const drawing = canvas.getContext('2d');
+    let frame = 0;
+    const paint = () => {
+      drawing.fillStyle = frame++ % 2 === 0 ? '#ddd' : '#333';
+      drawing.fillRect(0, 0, 480, 270);
+    };
+    paint();
+    video.srcObject = canvas.captureStream(10);
+    setInterval(paint, 100);
+    await video.play();
+  });
   await options.eval((id) => chrome.tabs.update(id, { active: true }), tabId);
   await toggleLive(chrome, page);
-  await until('重新开始捕获', readLive);
+  const delayed = await until('重新开始捕获', readLive);
+  if (delayed.playbackDelayMs > 0) {
+    assert.equal(delayed.playbackDelayMs, 1000);
+    await until('延迟画面实际播放', () => page.eval(() => document.querySelector('#lf-sync-host')
+      ?.shadowRoot.querySelector('video').currentTime > 0), 15000);
+    console.log('已验证音频延迟和延迟画面播放');
+  } else {
+    assert.equal(await page.eval(() => !!document.querySelector('#lf-sync-host')), false);
+    console.log('已验证音频直通时不启动延迟画面');
+  }
   offscreen = await chrome.attach((await getTarget('/offscreen/offscreen.html')).targetId);
+  await rememberTrack();
+  await page.command('Page.navigate', { url: service.url + '/fixture-next' });
+  await until('完整导航后释放捕获轨道及会话', async () => await trackState() === 'ended' && !await readLive());
+  await until('导航后新页面内容脚本就绪', async () => (await sendPage({ type: 'lf:status' }).catch(() => null))?.ok);
+  await toggleLive(chrome, page);
+  await until('导航后重新开始捕获', readLive);
   await rememberTrack();
   await chrome.send('Target.closeTarget', { targetId: page.targetId });
   await until('关闭标签页后释放捕获轨道及会话', async () => await trackState() === 'ended' && !await readLive());

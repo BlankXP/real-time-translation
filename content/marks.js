@@ -8,6 +8,9 @@
   'use strict';
 
   const marks = new Map();
+  const INTERACTIVE = 'a[href],button,input,select,textarea,summary,iframe,audio[controls],video[controls],'
+    + '[tabindex],[contenteditable]:not([contenteditable="false"]),[role="button"],[role="link"]';
+  const containsControls = (block) => block.matches(INTERACTIVE) || !!block.querySelector(INTERACTIVE);
 
   /** 按设置给译文元素上色 / 字号 / 徽标 */
   function applyStyleTo(el, settings) {
@@ -51,13 +54,16 @@
   function isCurrent(block, source) {
     const mark = marks.get(block);
     if (!mark?.success || mark.source !== source) return false;
-    if (mark.mode === 'replace') return mark.original.parentNode === block && mark.output.parentNode === block;
+    if (mark.mode === 'replace') {
+      return mark.original.parentNode === block && mark.output.parentNode === block && !containsControls(block);
+    }
     if (mark.mode === 'bilingual') return mark.output === block.nextElementSibling;
     return block.classList.contains('lf-hoverable');
   }
 
   function applyTranslation(block, translated, settings, source) {
-    const mode = (settings && settings.displayMode) || 'bilingual';
+    const requestedMode = settings?.displayMode || 'bilingual';
+    const mode = requestedMode === 'replace' && containsControls(block) ? 'bilingual' : requestedMode;
     const existing = marks.get(block);
     if (existing?.mode === mode && isCurrent(block, source)) return;
     removeTranslation(block);

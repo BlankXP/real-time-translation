@@ -8,6 +8,18 @@
   const SECRET_DB = 'lf:private';
   const privateStorage = openSecretStorage().catch(() => null);
   let settingsQueue = Promise.resolve();
+  let snapshotCache;
+  let storageRevision = 0;
+
+  function invalidateSettings() {
+    storageRevision++;
+    snapshotCache = undefined;
+  }
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if ((area === 'sync' && (changes[SETTINGS_KEY] || changes[COMMIT_KEY]))
+      || (area === 'local' && changes[SECRET_KEY])) invalidateSettings();
+  });
 
   async function openSecretStorage() {
     const local = chrome.storage.local;
@@ -77,6 +89,7 @@
   async function commitSettings(snapshot, pub, secrets) {
     const publicChanged = !sameSetting(pub, snapshot.storedPublic);
     const secretsChanged = !sameSetting(secrets, snapshot.secrets);
+    if (publicChanged || secretsChanged || snapshot.pending) invalidateSettings();
     const storeLocal = snapshot.secretStorage.write;
     if (publicChanged) {
       const bytes = new TextEncoder().encode(SETTINGS_KEY + JSON.stringify(pub)).length;
@@ -124,7 +137,7 @@
     const full = LF_MIGRATE_SETTINGS(LF_MERGE(LF_DEFAULTS, storedPublic || {}));
     const split = LF_SPLIT_SECRETS(full);
     snapshot.pub = split.pub;
-    if (split.hadKeys) {
+    if (split.hadKeys || split.hadSensitiveUrl) {
       const migrated = LF_MERGE_SECRETS(snapshot.secrets, split.secrets);
       try {
         await commitSettings(snapshot, split.pub, migrated);
@@ -140,20 +153,32 @@
     return snapshot;
   }
 
+  async function getSnapshot() {
+    if (snapshotCache) return snapshotCache;
+    const revision = storageRevision;
+    const snapshot = await readSettings();
+    if (revision === storageRevision && !snapshot.migrationPending) snapshotCache = snapshot;
+    return snapshot;
+  }
+
   function getSettings() {
-    return withSettings(async () => (await readSettings()).full);
+    return withSettings(async () => (await getSnapshot()).full);
   }
 
   function getPublicSettings() {
-    return withSettings(async () => (await readSettings()).pub);
+    return withSettings(async () => (await getSnapshot()).pub);
   }
 
   function editSettings(baseline, proposed, replaceCredentials) {
     return withSettings(async () => {
-      const snapshot = await readSettings();
+      const snapshot = await getSnapshot();
       if (snapshot.migrationPending) throw new Error('密钥迁移尚未完成，请稍后重试');
       const changes = mergeSettingsChanges(snapshot.full, baseline, proposed);
       const next = LF_SPLIT_SECRETS(changes);
+      if (next.hadSensitiveUrl) throw new Error('接口地址不能包含用户名、密码、查询参数或片段');
+      const active = LF_ACTIVE_PROVIDER(next.pub);
+      if (!active) throw new Error('至少需要保留一个启用的引擎');
+      next.pub.activeProviderId = active.id;
       // A stale editor can still send the old key alongside an edited endpoint.
       const previous = LF_SPLIT_SECRETS(baseline).secrets;
       for (const area of ['providers', 'voice']) {
@@ -162,7 +187,7 @@
           if (old && old.key === entry.key && old.scope !== entry.scope) delete next.secrets[area][id];
         }
       }
-    // Preserve dormant bound credentials for unchanged slots so unrelated edits do not erase them.
+      // Preserve dormant bound credentials for unchanged slots so unrelated edits do not erase them.
       if (!replaceCredentials) {
         const active = LF_SPLIT_SECRETS(snapshot.full).secrets;
         const keepDormant = (area, id, unchanged) => {
@@ -184,9 +209,9 @@
 
   function patchPublicSettings(patch, sender) {
     return withSettings(async () => {
-      const snapshot = await readSettings();
+      const snapshot = await getSnapshot();
       if (snapshot.migrationPending) throw new Error('密钥迁移尚未完成，请稍后重试');
-      const pub = snapshot.pub;
+      const pub = structuredClone(snapshot.pub);
       const tabUrl = sender.tab && (sender.tab.url || sender.url);
       if (LF_IS_BLOCKED_SITE(pub, tabUrl)) throw new Error('此站点已禁用 BPFlow');
       for (const field of ['sourceLang', 'targetLang']) {

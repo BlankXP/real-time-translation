@@ -6,6 +6,7 @@
   "scripts": {
     "test": "node --test \"tests/*.test.js\"",
     "test:chrome": "node --test tests/chrome-integration.js",
+    "package:extension": "python scripts/package-extension.py",
     "check": "node scripts/syntax-check.js",
     "lint": "eslint .",
     "verify": "npm run check && npm run lint && npm test"
